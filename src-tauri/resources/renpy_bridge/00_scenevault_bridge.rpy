@@ -24,7 +24,7 @@ init -1000 python:
     except ImportError:
         import __builtin__ as _sv_builtins
 
-    SCENEVAULT_BRIDGE_VERSION = "1.1.12"
+    SCENEVAULT_BRIDGE_VERSION = "1.1.13"
     SCENEVAULT_BRIDGE_SCHEMA = 1
 
     def _sv_text(value):
@@ -251,6 +251,24 @@ init -1000 python:
             self.screen_action_at = _sv_time.time()
             return self._screenshot_action(previous, from_screen=True)
 
+        def _extra_menu_layers(self):
+            # renpy.add_layer(..., menu_clear=True) marks transient UI that the
+            # engine itself clears in the game-menu context. Only those custom
+            # layers are safe to hide; other extra layers may contain content.
+            standard = ("master", "transient", "screens", "overlay", "x52Overlay")
+            menu_clear = getattr(renpy.config, "menu_clear_layers", [])
+            return [layer for layer in getattr(renpy.config, "layers", [])
+                    if layer not in standard and layer in menu_clear]
+
+        def _layers_to_clear(self):
+            layers = []
+            if "x52Overlay" in getattr(renpy.config, "layers", []):
+                layers.append("x52Overlay")
+            for layer in self._extra_menu_layers():
+                if layer not in layers:
+                    layers.append(layer)
+            return layers
+
         def _auto_hide_enabled(self):
             # Rust owns policy persistence. Python reads only this small local
             # cache file and never opens the application's SQLite database.
@@ -321,13 +339,17 @@ init -1000 python:
             interface_layer = getattr(renpy.config, "interface_layer", "screens")
             if interface_layer not in layers or _sv_builtins.any(layer not in ("screens", "top", "bottom", "x52Overlay") for layer in layers):
                 return "custom context layers"
+            clearable = self._extra_menu_layers()
             for name, allowed in (
                 ("layers", ("master", "transient", "screens", "overlay", "x52Overlay")),
                 ("top_layers", ("top",)), ("bottom_layers", ("bottom",)),
             ):
-                if _sv_builtins.any(layer not in allowed for layer in getattr(renpy.config, name, [])):
+                if _sv_builtins.any(
+                    layer not in allowed and (name != "layers" or layer not in clearable)
+                    for layer in getattr(renpy.config, name, [])
+                ):
                     return "custom display layers"
-            if "x52Overlay" in getattr(renpy.config, "layers", []) and not _sv_builtins.callable(getattr(renpy, "scene", None)):
+            if self._layers_to_clear() and not _sv_builtins.callable(getattr(renpy, "scene", None)):
                 return "missing overlay API"
             if getattr(renpy.config, "always_shown_screens", []):
                 return "always-shown screens"
@@ -353,11 +375,10 @@ init -1000 python:
 
         def _capture_hidden_frame(self, filename):
             ui = renpy.ui
-            # URM adds its controls above the standard screen layer. Clear
-            # only this known UI layer inside the copied capture context;
-            # returning from the context restores the game's original layer.
-            if "x52Overlay" in getattr(renpy.config, "layers", []):
-                renpy.scene(layer="x52Overlay")
+            # Clear transient UI layers only inside the copied capture context;
+            # returning from the context restores the game's original layers.
+            for layer in self._layers_to_clear():
+                renpy.scene(layer=layer)
             # Match the engine's standard H interaction: keep spoken dialogue
             # playing through this temporary interaction using its public API.
             sustain = getattr(renpy.store, "voice_sustain", None)
