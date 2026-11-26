@@ -3,13 +3,13 @@ import { computed } from "vue";
 import {
   Camera, ChevronRight, CircleAlert, FolderKanban, MoreHorizontal, Pencil, Play, Trash2,
 } from "@lucide/vue";
-import CaptureThumbnail from "@/components/capture/CaptureThumbnail.vue";
 import RenpyBadge from "@/components/capture/RenpyBadge.vue";
 import ProjectArchiveSummary from "@/components/project/ProjectArchiveSummary.vue";
+import ProjectCoverImage from "@/components/project/ProjectCoverImage.vue";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import type { CaptureItem, ProjectArchiveUsage, ProjectOverviewSummary } from "@/lib/capture-api";
+import type { ProjectArchiveUsage, ProjectOverviewSummary } from "@/lib/capture-api";
 import { archiveSpecSummary, archiveSpecTooltip, engineVersionList } from "@/lib/image-facts";
 
 const props = defineProps<{
@@ -25,10 +25,11 @@ const emit = defineEmits<{
   contextmenu: [event: MouseEvent];
 }>();
 
-const coverItem = computed(() => {
-  const id = props.project.coverCaptureItemId ?? props.project.latestCaptureItemId;
-  return id ? { id, sourcePath: "capture.jpg" } as CaptureItem : null;
-});
+const coverCaptureId = computed(() =>
+  props.project.coverCaptureItemId ??
+  props.project.defaultCoverCaptureItemId ??
+  props.project.latestCaptureItemId,
+);
 const archiveSpec = computed(() => archiveSpecSummary(
   props.project.archiveOutputSize,
   props.project.archiveOutputFormat,
@@ -65,12 +66,10 @@ const activity = computed(() => {
   <article class="project-home-card" @contextmenu="emit('contextmenu', $event)">
     <!-- Keep the cover sharp; the same image continues behind the glass below. -->
     <div class="card-backdrop" aria-hidden="true">
-      <CaptureThumbnail
-        v-if="coverItem"
-        :item="coverItem"
-        variant="source"
-        fallback-variant="destination"
-        size="full"
+      <ProjectCoverImage
+        v-if="coverCaptureId"
+        :project-id="project.projectId"
+        :cover-capture-item-id="coverCaptureId"
         alt=""
       />
     </div>
@@ -82,7 +81,7 @@ const activity = computed(() => {
       :aria-label="`打开项目：${project.name}`"
       @click="emit('open')"
     >
-      <span v-if="!coverItem" class="card-cover-empty">
+      <span v-if="!coverCaptureId" class="card-cover-empty">
         <FolderKanban :size="30" aria-hidden="true" />
         <span>暂无可用封面</span>
       </span>

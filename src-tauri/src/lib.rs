@@ -388,6 +388,7 @@ pub fn run() {
             commands::project::set_project_source_directory_enabled,
             commands::project::set_project_destination_directory,
             commands::project::set_project_cover,
+            commands::project::read_project_cover,
             commands::asset::create_asset,
             commands::character::create_character,
             commands::character::list_characters,

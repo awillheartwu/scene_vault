@@ -577,7 +577,7 @@ async fn readable_capture_path(
     variant: &str,
 ) -> Result<(std::path::PathBuf, capture_service::SourceIdentityTiming), AppError> {
     if variant == "source" {
-        return capture_service::validate_source_identity_timed(pool, item).await;
+        return capture_service::validate_source_for_display_timed(pool, item).await;
     }
     let path = capture_service::image_path(item, variant)?;
     if variant != "destination" {

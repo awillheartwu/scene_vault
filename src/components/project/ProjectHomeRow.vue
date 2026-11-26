@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { Camera, CircleAlert, FolderKanban, MoreHorizontal, Pencil, Play, Trash2 } from "@lucide/vue";
-import CaptureThumbnail from "@/components/capture/CaptureThumbnail.vue";
 import RenpyBadge from "@/components/capture/RenpyBadge.vue";
+import ProjectCoverImage from "@/components/project/ProjectCoverImage.vue";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import type { CaptureItem, ProjectArchiveUsage, ProjectOverviewSummary } from "@/lib/capture-api";
+import type { ProjectArchiveUsage, ProjectOverviewSummary } from "@/lib/capture-api";
 import { archiveSpecSummary, archiveSpecTooltip, engineVersionList } from "@/lib/image-facts";
 import { projectArchivePresentation } from "@/lib/project-archive-usage";
 
@@ -23,10 +23,11 @@ const emit = defineEmits<{
   contextmenu: [event: MouseEvent];
 }>();
 
-const coverItem = computed(() => {
-  const id = props.project.coverCaptureItemId ?? props.project.latestCaptureItemId;
-  return id ? { id, sourcePath: "capture.jpg" } as CaptureItem : null;
-});
+const coverCaptureId = computed(() =>
+  props.project.coverCaptureItemId ??
+  props.project.defaultCoverCaptureItemId ??
+  props.project.latestCaptureItemId,
+);
 const archive = computed(() => projectArchivePresentation(props.project, props.archiveUsage));
 const archiveSize = computed(() => archive.value.totalSize.split(" "));
 const archiveSpec = computed(() => archiveSpecSummary(
@@ -73,11 +74,10 @@ const activity = computed(() => {
             :aria-label="`打开项目：${project.name}`"
             @click="emit('open')"
           >
-            <CaptureThumbnail
-              v-if="coverItem"
-              :item="coverItem"
-              variant="source"
-              fallback-variant="destination"
+            <ProjectCoverImage
+              v-if="coverCaptureId"
+              :project-id="project.projectId"
+              :cover-capture-item-id="coverCaptureId"
               alt=""
             />
             <FolderKanban v-else :size="23" aria-hidden="true" />

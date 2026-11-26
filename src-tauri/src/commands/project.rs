@@ -1,4 +1,4 @@
-use tauri::State;
+use tauri::{Manager, State};
 
 use crate::{
     db::AppState,
@@ -18,7 +18,7 @@ use crate::{
     },
     services::{
         archive_output_settings_service, log_service, project_archive_usage_service,
-        project_service,
+        project_cover_service, project_service,
     },
 };
 
@@ -80,11 +80,21 @@ pub async fn preview_project_deletion(
 
 #[tauri::command]
 pub async fn delete_project(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     project_id: String,
 ) -> Result<ProjectDeletionPreview, AppError> {
-    let result = project_service::delete_project(&state.pool, &project_id).await?;
-    project_event("deleted", &project_id);
+    let project_id = project_id.trim();
+    let _guard = project_cover_service::lock(project_id).await;
+    let result = project_service::delete_project(&state.pool, project_id).await?;
+    match app.path().app_data_dir() {
+        Ok(root) => project_cover_service::remove_cover(&root, project_id),
+        Err(error) => log_service::warn(
+            "project.cover",
+            format!("cannot remove cover for {project_id}: {error}"),
+        ),
+    }
+    project_event("deleted", project_id);
     Ok(result)
 }
 
@@ -146,12 +156,51 @@ pub async fn set_project_destination_directory(
 
 #[tauri::command]
 pub async fn set_project_cover(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     input: SetProjectCoverInput,
 ) -> Result<Project, AppError> {
-    let project = project_service::set_cover(&state.pool, input).await?;
+    let app_data_root = app.path().app_data_dir();
+    let project = {
+        let _guard = project_cover_service::lock(input.project_id.trim()).await;
+        let project = project_service::set_cover(&state.pool, input).await?;
+        if let (None, Ok(root)) = (&project.cover_capture_item_id, &app_data_root) {
+            project_cover_service::remove_cover(root, &project.id);
+        }
+        project
+    };
+    let cover_result = match (app_data_root, project.cover_capture_item_id.as_deref()) {
+        (Ok(root), Some(id)) => {
+            project_cover_service::refresh_cover(&state.pool, &root, &project.id, id).await
+        }
+        (Ok(_), None) => Ok(()),
+        (Err(error), _) => Err(error.into()),
+    };
+    if let Err(error) = cover_result {
+        log_service::record_event(LogRecord {
+            level: LogLevel::Warn,
+            module: "project.cover".to_owned(),
+            event: Some("update_failed".to_owned()),
+            project_id: Some(project.id.clone()),
+            capture_item_id: project.cover_capture_item_id.clone(),
+            message: format!("cannot update persisted cover: {error}"),
+            ..Default::default()
+        });
+    }
     project_event("cover_updated", &project.id);
     Ok(project)
+}
+
+#[tauri::command]
+pub async fn read_project_cover(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<tauri::ipc::Response, AppError> {
+    let root = app.path().app_data_dir()?;
+    let bytes =
+        project_cover_service::read_or_ensure_cover(&state.pool, &root, &project_id).await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]

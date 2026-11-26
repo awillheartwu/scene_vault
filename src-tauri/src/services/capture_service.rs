@@ -458,6 +458,45 @@ pub(crate) async fn validate_source_identity_timed(
     Ok((path, timing))
 }
 
+/// Uses matching source metadata for display reads only. Processing must use
+/// the full content check in `validate_source_identity`.
+pub(crate) async fn validate_source_for_display_timed(
+    pool: &SqlitePool,
+    item: &CaptureItem,
+) -> Result<(PathBuf, SourceIdentityTiming), AppError> {
+    let path = PathBuf::from(&item.source_path);
+    let stat_started = Instant::now();
+    let metadata = match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {
+            set_source_file_state(pool, &item.id, "missing").await?;
+            clear_source_facts_best_effort(pool, &item.id).await;
+            return Err(AppError::NotFound("capture source image".to_owned()));
+        }
+    };
+    let stat_ms = elapsed_ms(stat_started);
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|value| unix_millis(value).ok());
+    if item.source_file_state == "available"
+        && item.content_hash.is_some()
+        && i64::try_from(metadata.len()).ok() == item.file_size
+        && modified.is_some()
+        && modified == item.modified_at_ms
+    {
+        return Ok((
+            path,
+            SourceIdentityTiming {
+                stat_ms,
+                ..Default::default()
+            },
+        ));
+    }
+    validate_source_identity_timed(pool, item).await
+}
+
 /// Best-effort facts refresh: an unreadable header must never fail capture
 /// registration or identity validation.
 async fn refresh_source_facts_best_effort(

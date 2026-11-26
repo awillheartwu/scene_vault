@@ -103,11 +103,15 @@ message 为 `key=value` 分段毫秒值）；前端对应记录上报 module `ca
 读取耗时（invoke 往返，含 IPC 传输；不含 Blob 构建与 img 解码）。两条记录都带
 `captureItemId`，可按图片关联；前端也记录失败读取的往返耗时，后端分段仍以成功读取为准。
 
+`read_project_cover` 在 `project.cover` / `ui.project.cover` 记录 `read_timing`。后端记录
+本地封面命中状态、项目 ID 和实际截图 ID，前端记录 IPC 往返耗时。
+
 分段含义：
 
 - `guard` / `item` / `settings`：撤销分类互斥锁、条目查询、设置读取的数据库耗时。
 - `validate` 及子项 `vstat`（stat）/`vread`（读文件）/`vhash`（SHA-256）/`vdb`（写回状态）：
-  源文件校验，source 变体每次读取都执行整文件哈希；非 source 变体这四项为 0。
+  只读 source 变体在原图可用、已有哈希且大小和修改时间匹配时只读取元数据；否则按原有
+  身份校验处理。处理和写入路径继续执行完整 SHA-256 校验。非 source 变体这四项为 0。
 - `thumb` 及其子项：`permit`（等待生成许可）、`lookup`（缓存指纹与哈希校验）、
   `decode`（解码原图并编码 JPEG，仅未命中时非零）、`publish`（写缓存与目录维护）。
 - `kind=full` 的原图直读只有 `item` / `validate` / `read`。

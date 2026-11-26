@@ -14,6 +14,27 @@ use crate::{
     },
 };
 
+const MANUAL_COVER_JOIN: &str = r#"
+    LEFT JOIN capture_items cover
+      ON cover.id = p.cover_capture_item_id
+     AND cover.project_id = p.id
+     AND cover.classification <> 'private'
+"#;
+
+const DEFAULT_COVER_CAPTURE_ITEM_ID: &str = r#"
+    SELECT item.id
+    FROM capture_items item
+    WHERE item.project_id = p.id
+      AND item.classification <> 'private'
+    ORDER BY CASE
+        WHEN item.source_file_state <> 'missing'
+          OR (item.destination_path IS NOT NULL AND item.destination_path <> ''
+              AND item.destination_file_state <> 'missing') THEN 0
+        ELSE 1
+    END ASC, item.captured_at ASC, item.id ASC
+    LIMIT 1
+"#;
+
 pub async fn create(pool: &SqlitePool, input: CreateProjectInput) -> Result<Project, AppError> {
     let name = input.name.trim();
     if name.is_empty() {
@@ -223,7 +244,7 @@ pub async fn list_overviews(pool: &SqlitePool) -> Result<Vec<ProjectOverviewSumm
         super::log_service::warn("engine.version", format!("version refresh failed: {error}"));
     }
     let global = crate::services::archive_output_settings_service::get(pool).await?;
-    let summaries = sqlx::query_as::<_, ProjectOverviewSummary>(
+    let sql = format!(
         r#"
         WITH capture_stats AS (
             SELECT
@@ -257,16 +278,8 @@ pub async fn list_overviews(pool: &SqlitePool) -> Result<Vec<ProjectOverviewSumm
             p.id AS project_id,
             p.name,
             p.description,
-            CASE
-                WHEN EXISTS (
-                    SELECT 1
-                    FROM capture_items cover
-                    WHERE cover.id = p.cover_capture_item_id
-                      AND cover.project_id = p.id
-                      AND cover.classification <> 'private'
-                ) THEN p.cover_capture_item_id
-                ELSE NULL
-            END AS cover_capture_item_id,
+            cover.id AS cover_capture_item_id,
+            ({DEFAULT_COVER_CAPTURE_ITEM_ID}) AS default_cover_capture_item_id,
             p.created_at,
             COALESCE(src.source_count, 0) AS source_count,
             (p.destination_directory IS NOT NULL AND p.destination_directory <> '') AS destination_configured,
@@ -315,19 +328,40 @@ pub async fn list_overviews(pool: &SqlitePool) -> Result<Vec<ProjectOverviewSumm
                 LIMIT 1
             ) AS latest_capture_item_id
         FROM projects p
+        {MANUAL_COVER_JOIN}
         LEFT JOIN capture_stats cs ON cs.project_id = p.id
         LEFT JOIN session_stats ss ON ss.project_id = p.id
         LEFT JOIN source_stats src ON src.project_id = p.id
         ORDER BY last_activity_at DESC, p.name COLLATE NOCASE ASC
         "#,
-    )
-    .bind(&global.size)
-    .bind(&global.format)
-    .bind(global.quality)
-    .fetch_all(pool)
-    .await?;
+    );
+    let summaries = sqlx::query_as::<_, ProjectOverviewSummary>(&sql)
+        .bind(&global.size)
+        .bind(&global.format)
+        .bind(global.quality)
+        .fetch_all(pool)
+        .await?;
 
     Ok(summaries)
+}
+
+pub async fn resolve_cover_capture_item_id(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<Option<String>, AppError> {
+    let sql = format!(
+        r#"
+        SELECT COALESCE(cover.id, ({DEFAULT_COVER_CAPTURE_ITEM_ID}))
+        FROM projects p
+        {MANUAL_COVER_JOIN}
+        WHERE p.id = ?
+        "#,
+    );
+    let id = sqlx::query_scalar::<_, Option<String>>(&sql)
+        .bind(project_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(id.flatten())
 }
 
 pub async fn list_source_directories(
@@ -524,7 +558,7 @@ pub async fn set_destination_directory(
 /// Pins (or clears) the project cover capture. Person, scene and unclassified
 /// captures are valid; private captures are rejected because Home hides that
 /// category by default. The capture must belong to the project; NULL/empty
-/// clears the custom cover so Home falls back to the latest capture again.
+/// clears the custom cover so Home falls back to the default first capture.
 pub async fn set_cover(
     pool: &SqlitePool,
     input: SetProjectCoverInput,

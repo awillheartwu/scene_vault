@@ -8,7 +8,7 @@ pub struct Project {
     pub description: Option<String>,
     pub cover_asset_id: Option<String>,
     /// Capture the user picked as the project cover, if any. Home shows it
-    /// instead of the latest capture until cleared.
+    /// instead of the default first capture until cleared.
     pub cover_capture_item_id: Option<String>,
     /// Last capture source directory used for this project, if any.
     pub last_source_directory: Option<String>,
@@ -56,6 +56,7 @@ pub struct ProjectOverviewSummary {
     pub archive_output_quality: i64,
     pub last_activity_at: String,
     pub latest_capture_item_id: Option<String>,
+    pub default_cover_capture_item_id: Option<String>,
     pub cover_capture_item_id: Option<String>,
 }
 

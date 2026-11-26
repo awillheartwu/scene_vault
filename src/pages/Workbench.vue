@@ -957,7 +957,7 @@ function toggleProjectCover() {
     const clear = selectedIsProjectCover.value;
     const updated = await captureApi.setProjectCover(projectId.value, clear ? null : item.id);
     projects.value = projects.value.map((project) => (project.id === updated.id ? updated : project));
-    toast.success(clear ? "已取消项目封面，首页恢复为最近截图。" : "已设为项目封面。");
+    toast.success(clear ? "已取消自定义封面，首页恢复默认封面。" : "已设为项目封面。");
   });
 }
 
@@ -1822,7 +1822,7 @@ onBeforeUnmount(() => {
                   :disabled="busy"
                   :title="
                     selectedIsProjectCover
-                      ? '清除自定义封面，首页恢复为最近截图'
+                      ? '清除自定义封面，首页恢复默认封面'
                       : '把当前截图设为项目封面（首页网格与列表都会使用这张图；收藏图不会作为封面）'
                   "
                   @click="toggleProjectCover"

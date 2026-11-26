@@ -97,6 +97,7 @@ export interface ProjectOverviewSummary {
   lastActivityAt: string;
   latestCaptureItemId: string | null;
   coverCaptureItemId: string | null;
+  defaultCoverCaptureItemId?: string | null;
 }
 
 export interface ProjectArchiveUsage {
@@ -843,6 +844,31 @@ export const captureApi = {
   listProjects: () => invoke<Project[]>("list_projects"),
   listProjectOverviews: () =>
     invoke<ProjectOverviewSummary[]>("list_project_overviews"),
+  readProjectCover: async (projectId: string) => {
+    const started = performance.now();
+    let bytes: ArrayBuffer | undefined;
+    try {
+      bytes = await invoke<ArrayBuffer>(
+        "read_project_cover",
+        { projectId },
+        { recordFailure: false },
+      );
+      return bytes;
+    } finally {
+      void tauriInvoke("record_client_event", {
+        input: {
+          level: "debug",
+          module: "project.cover",
+          event: "read_timing",
+          message: `read_project_cover projectId=${projectId} bytes=${bytes?.byteLength ?? 0}`,
+          operationId: "read_project_cover",
+          durationMs: performance.now() - started,
+          outcome: bytes ? "ok" : "failed",
+          channel: "perf",
+        },
+      }).catch(() => undefined);
+    }
+  },
   listProjectArchiveUsage: (
     requestId: string,
     onProgress: (usage: ProjectArchiveUsage) => void,
