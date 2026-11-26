@@ -112,9 +112,14 @@ message 为 `key=value` 分段毫秒值）；前端对应记录上报 module `ca
 - `validate` 及子项 `vstat`（stat）/`vread`（读文件）/`vhash`（SHA-256）/`vdb`（写回状态）：
   只读 source 变体在原图可用、已有哈希且大小和修改时间匹配时只读取元数据；否则按原有
   身份校验处理。处理和写入路径继续执行完整 SHA-256 校验。非 source 变体这四项为 0。
-- `thumb` 及其子项：`permit`（等待生成许可）、`lookup`（缓存指纹与哈希校验）、
+- `thumb` 及其子项：`permit`（等待生成许可）、`lookup`（缓存检查，慢路径含文件指纹校验）、
   `decode`（解码原图并编码 JPEG，仅未命中时非零）、`publish`（写缓存与目录维护）。
 - `kind=full` 的原图直读只有 `item` / `validate` / `read`。
+
+`fast=true hit=true` 表示派生图或归档图按数据库路径与生成代次复用本地缓存，且 JPEG 的
+SHA-256 与 v2 sidecar 匹配。此时 `validate` 及其子项、`settings`、`permit`、`decode` 和
+`publish` 均为 `0.0`，`lookup` 记录本地缓存读取和配对校验。外部同路径替换以
+「检查项目文件」的归档状态或重新处理、归档的结果为准。
 
 性能日志写入独立文件（不进入应用内“历史 → 调试日志”面板，避免刷屏）：
 `%LOCALAPPDATA%\com.scenevault.desktop\logs\perf\perf-*.jsonl`（同样按大小轮转与清理）；
@@ -129,9 +134,10 @@ pwsh -File scripts\analyze-image-timing.ps1 -Csv work\image-timing.csv
 ```
 
 脚本按 变体、缓存命中与否输出 count/均值/p50/p90/max。判断口径：`decode` 大或 `hit=false` 占比高
-说明在读图时生成缩略图；`permit` 大是在等生成许可（并发上限为后台处理并行度，1–32）；`lookup` 大是
-缓存校验慢（网络盘、杀软扫描）；`validate` 大是源文件整文件校验；前端 `durationMs` 明显高于后端 `total`
-时差额包含 IPC 传输、序列化和前端调度等待。
+说明在读图时生成缩略图。`permit` 大表示在等生成许可（并发上限为后台处理并行度，1–32）。
+`lookup` 大表示缓存检查耗时，可结合 `fast` 判断是在读本地缓存还是同时核对实际文件指纹。
+`validate` 大时可结合 `vread`、`vhash` 判断源文件整文件校验开销。前端 `durationMs` 明显高于
+后端 `total` 时，差额包含 IPC 传输、序列化和前端调度等待。
 
 性能通道在 release 构建中同样启用，受同一个日志开关控制。扩展记录包括：
 

@@ -507,38 +507,58 @@ pub async fn read_capture_thumbnail(
     let item = capture_service::get_item(&state.pool, input.capture_item_id.trim()).await?;
     let item_ms = elapsed_ms(item_started);
     let variant = input.variant.trim();
-    let validate_started = Instant::now();
-    let (path, identity) = readable_capture_path(&state.pool, &item, variant).await?;
-    let validate_ms = elapsed_ms(validate_started);
-    let cache_root = app.path().app_local_data_dir()?;
-    let settings_started = Instant::now();
-    let settings = crate::services::app_settings_service::get(&state.pool).await?;
-    let settings_ms = elapsed_ms(settings_started);
-    let limit_bytes = (settings.thumbnail_cache_size_mb as u64).saturating_mul(1024 * 1024);
     let generation = thumbnail_service::capture_generation(
         variant,
         item.processing_version,
         item.processed_at.as_deref(),
         item.archived_at.as_deref(),
     );
-    let thumbnail_started = Instant::now();
-    let read = thumbnail_service::read_thumbnail_timed(
-        &cache_root,
-        &item.id,
-        variant,
-        &path,
-        limit_bytes,
-        &generation,
-    )
-    .await?;
-    let thumbnail_ms = elapsed_ms(thumbnail_started);
+    let fast_started = Instant::now();
+    let cached = if variant == "source" {
+        None
+    } else if let Ok(root) = app.path().app_local_data_dir() {
+        thumbnail_service::try_read_cached_fast(&root, &item, variant, &generation).await
+    } else {
+        None
+    };
+    let fast = cached.is_some();
+    let (read, identity, validate_ms, settings_ms, thumbnail_ms) = match cached {
+        Some(read) => (read, Default::default(), 0.0, 0.0, elapsed_ms(fast_started)),
+        None => {
+            let validate_started = Instant::now();
+            let (path, identity) = readable_capture_path(&state.pool, &item, variant).await?;
+            let validate_ms = elapsed_ms(validate_started);
+            let cache_root = app.path().app_local_data_dir()?;
+            let settings_started = Instant::now();
+            let settings = crate::services::app_settings_service::get(&state.pool).await?;
+            let settings_ms = elapsed_ms(settings_started);
+            let limit_bytes = (settings.thumbnail_cache_size_mb as u64).saturating_mul(1024 * 1024);
+            let thumbnail_started = Instant::now();
+            let read = thumbnail_service::read_thumbnail_timed(
+                &cache_root,
+                &item.id,
+                variant,
+                &path,
+                limit_bytes,
+                &generation,
+            )
+            .await?;
+            (
+                read,
+                identity,
+                validate_ms,
+                settings_ms,
+                elapsed_ms(thumbnail_started),
+            )
+        }
+    };
     let total_ms = elapsed_ms(started);
     let timing = read.timing;
     log_image_read_timing(
         "read_capture_thumbnail",
         &item.id,
         format!(
-            "variant={variant} kind=thumb bytes={} total={total_ms:.1} guard={guard_ms:.1} item={item_ms:.1} validate={validate_ms:.1} vstat={:.1} vread={:.1} vhash={:.1} vdb={:.1} settings={settings_ms:.1} thumb={thumbnail_ms:.1} permit={:.1} lookup={:.1} decode={:.1} publish={:.1} hit={}",
+            "variant={variant} kind=thumb bytes={} total={total_ms:.1} guard={guard_ms:.1} item={item_ms:.1} validate={validate_ms:.1} vstat={:.1} vread={:.1} vhash={:.1} vdb={:.1} settings={settings_ms:.1} thumb={thumbnail_ms:.1} permit={:.1} lookup={:.1} decode={:.1} publish={:.1} hit={} fast={fast}",
             read.bytes.len(),
             identity.stat_ms,
             identity.read_ms,

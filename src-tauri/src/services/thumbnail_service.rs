@@ -1,4 +1,4 @@
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -12,9 +12,10 @@ use crate::{
     error::AppError,
     models::{
         app_settings::{MAX_IMAGE_PROCESSING_CORE_LIMIT, MIN_IMAGE_PROCESSING_CORE_LIMIT},
+        capture::CaptureItem,
         diagnostics::{LogLevel, LogRecord},
     },
-    services::{image_processing_service, log_service, timing::elapsed_ms},
+    services::{capture_service, image_processing_service, log_service, timing::elapsed_ms},
 };
 
 /// Longest edge of generated thumbnails. 320px keeps text in annotated views
@@ -157,6 +158,18 @@ struct CacheMetadata {
     thumbnail_sha256: Vec<u8>,
 }
 
+fn read_cache_metadata(sidecar: &Path) -> Option<CacheMetadata> {
+    let bytes = std::fs::read(sidecar).ok()?;
+    let metadata: CacheMetadata = serde_json::from_slice(&bytes).ok()?;
+    (metadata.version == 2).then_some(metadata)
+}
+
+fn read_paired_thumbnail(cache: &Path, metadata: &CacheMetadata) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(cache).ok()?;
+    // Verify the JPEG and sidecar belong together after a two-file publish.
+    (Sha256::digest(&bytes)[..] == metadata.thumbnail_sha256[..]).then_some(bytes)
+}
+
 fn fingerprint(source: &Path, generation: &str) -> Result<SourceFingerprint, AppError> {
     let mut file = std::fs::File::open(source)
         .map_err(|error| AppError::Image(format!("cannot open {}: {error}", source.display())))?;
@@ -201,7 +214,7 @@ fn fingerprint(source: &Path, generation: &str) -> Result<SourceFingerprint, App
 /// commands. A cache hit shows up as decode_ms == 0 with cache_hit == true.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ThumbnailReadTiming {
-    /// Waiting for a generation slot; cache hits take a slot as well.
+    /// Waiting for a generation slot on the fingerprint-checked path.
     pub permit_wait_ms: f64,
     /// Cache validation: source fingerprints, sidecar parse and byte hashing.
     pub lookup_ms: f64,
@@ -216,6 +229,50 @@ pub struct ThumbnailReadTiming {
 pub struct ThumbnailRead {
     pub bytes: Vec<u8>,
     pub timing: ThumbnailReadTiming,
+}
+
+/// Reuse derived thumbnails for the stored path and production generation.
+/// The display lookup reads only the local cache pair.
+pub(crate) async fn try_read_cached_fast(
+    root: &Path,
+    item: &CaptureItem,
+    variant: &str,
+    generation: &str,
+) -> Option<ThumbnailRead> {
+    let generated_at = match variant {
+        "destination" if item.destination_file_state == "available" => item.archived_at.as_deref(),
+        "avatar" | "annotated" => item.processed_at.as_deref(),
+        _ => None,
+    }?;
+    let expected_path = capture_service::image_path(item, variant).ok()?;
+    if generated_at.trim().is_empty() || expected_path.as_os_str().is_empty() {
+        return None;
+    }
+
+    let cache = cache_path(root, &item.id, variant);
+    let generation = generation.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let metadata = read_cache_metadata(&cache.with_extension("json"))?;
+        // Compare the stored path text so relinking invalidates the old cache.
+        if metadata.source.path.as_os_str() != expected_path.as_os_str()
+            || metadata.source.generation != generation
+        {
+            return None;
+        }
+        let bytes = read_paired_thumbnail(&cache, &metadata)?;
+        Some(ThumbnailRead {
+            bytes,
+            timing: ThumbnailReadTiming {
+                lookup_ms: elapsed_ms(started),
+                cache_hit: true,
+                ..Default::default()
+            },
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Pass the capture processing_version (and source/derived variant identity)
@@ -296,20 +353,14 @@ fn read_cached_timed(
     let sidecar = cache.with_extension("json");
     for _ in 0..3 {
         let before = fingerprint(source, generation)?;
-        if let Ok(metadata) = std::fs::read(&sidecar) {
-            if let Ok(metadata) = serde_json::from_slice::<CacheMetadata>(&metadata) {
-                if metadata.version == 2 && metadata.source == before {
-                    if let Ok(bytes) = std::fs::read(cache) {
-                        // Also rejects interrupted/cross-process two-file publication.
-                        if Sha256::digest(&bytes).to_vec() == metadata.thumbnail_sha256
-                            && fingerprint(source, generation)? == before
-                        {
-                            timing.cache_hit = true;
-                            finish_timing(&mut timing, started);
-                            return Ok((bytes, timing));
-                        }
-                    }
-                }
+        let cached = read_cache_metadata(&sidecar)
+            .filter(|metadata| metadata.source == before)
+            .and_then(|metadata| read_paired_thumbnail(cache, &metadata));
+        if let Some(bytes) = cached {
+            if fingerprint(source, generation)? == before {
+                timing.cache_hit = true;
+                finish_timing(&mut timing, started);
+                return Ok((bytes, timing));
             }
         }
         // Unproven old caches are regenerated lazily on first visible use.
@@ -345,8 +396,19 @@ fn read_cached_timed(
         let _ = std::fs::remove_file(&temporary);
         let _ = std::fs::remove_file(&temporary_metadata);
         publish?;
-        if fingerprint(source, generation)? != metadata.source {
+        let after = fingerprint(source, generation);
+        if !matches!(&after, Ok(fingerprint) if fingerprint == &metadata.source) {
+            // A later display lookup can trust the pair without opening the source.
+            // Invalidate this publication before retrying or returning the I/O error.
+            if let Err(error) = std::fs::remove_file(&sidecar) {
+                if error.kind() != ErrorKind::NotFound {
+                    // Break the pair if the sidecar cannot be removed.
+                    let _ = std::fs::remove_file(cache);
+                    return Err(error.into());
+                }
+            }
             timing.publish_ms += elapsed_ms(publish_started);
+            after?;
             continue;
         }
         let writes = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;

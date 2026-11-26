@@ -951,24 +951,25 @@ async fn resolve_archive_destination(
     extension: &str,
     source: &Path,
 ) -> Result<PathBuf, AppError> {
+    if !archive_naming::uses_seq(naming) {
+        let base_name = archive_naming::render(naming, context);
+        return Ok(directory.join(format!("{base_name}.{extension}")));
+    }
+
     let expected_size = tokio::fs::metadata(source).await?.len();
-    let expected_hash = capture_service::sha256_file(source).await?;
-    let uses_seq = archive_naming::uses_seq(naming);
+    let mut expected_hash = None;
     let mut seq: u32 = 1;
     loop {
-        let base_name = if uses_seq {
-            archive_naming::render_with_seq(naming, context, seq)
-        } else {
-            archive_naming::render(naming, context)
-        };
+        let base_name = archive_naming::render_with_seq(naming, context, seq);
         let candidate = directory.join(format!("{base_name}.{extension}"));
-        if !uses_seq {
-            return Ok(candidate);
-        }
         match tokio::fs::metadata(&candidate).await {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
             Ok(metadata) if metadata.is_file() && metadata.len() == expected_size => {
-                if capture_service::sha256_file(&candidate).await? == expected_hash {
+                if expected_hash.is_none() {
+                    expected_hash = Some(capture_service::sha256_file(source).await?);
+                }
+                let candidate_hash = capture_service::sha256_file(&candidate).await?;
+                if expected_hash.as_deref() == Some(candidate_hash.as_str()) {
                     return Ok(candidate);
                 }
             }
