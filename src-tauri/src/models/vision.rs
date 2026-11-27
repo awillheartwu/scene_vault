@@ -190,6 +190,9 @@ pub struct VisionTimings {
     pub annotate_ms: Option<f64>,
     pub crop_ms: Option<f64>,
     pub write_ms: Option<f64>,
+    pub encode_write_ms: Option<f64>,
+    pub fsync_ms: Option<f64>,
+    pub rename_ms: Option<f64>,
     pub process_total_ms: Option<f64>,
     pub service_total_ms: Option<f64>,
 }

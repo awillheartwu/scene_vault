@@ -19,11 +19,15 @@ pub fn restore_dev_runtime_affinity() -> std::io::Result<Option<(usize, usize)>>
     }
 }
 
+pub fn register_external_game_pid(pid: u32) {
+    platform::register_external_game_pid(pid);
+}
+
 pub fn sample() -> ProcessResourceStatus {
     platform::sample()
 }
 
-pub fn sample_for_monitor() -> ProcessResourceStatus {
+pub fn sample_for_monitor() -> (ProcessResourceStatus, Option<ProcessResourceGroup>) {
     platform::sample_for_monitor()
 }
 
@@ -35,8 +39,10 @@ pub fn monitor_details() -> serde_json::Value {
 mod platform {
     use super::*;
 
-    pub fn sample_for_monitor() -> ProcessResourceStatus {
-        sample()
+    pub fn register_external_game_pid(_pid: u32) {}
+
+    pub fn sample_for_monitor() -> (ProcessResourceStatus, Option<ProcessResourceGroup>) {
+        (sample(), None)
     }
 
     pub fn monitor_details() -> serde_json::Value {
@@ -122,6 +128,79 @@ mod platform {
 
     static CPU_SAMPLES: OnceLock<Mutex<HashMap<u32, CpuSample>>> = OnceLock::new();
     static MONITOR_CPU_SAMPLES: OnceLock<Mutex<HashMap<u32, CpuSample>>> = OnceLock::new();
+    /// PIDs of external games launched via `game_launch_service`, paired with
+    /// their Windows creation timestamp to guard against PID reuse.
+    static EXTERNAL_GAME_PIDS: OnceLock<Mutex<HashMap<u32, Option<u64>>>> = OnceLock::new();
+
+    pub fn register_external_game_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        let creation = query_process_creation_ticks(pid);
+        let map = EXTERNAL_GAME_PIDS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(pid, creation);
+    }
+
+    fn active_external_game_roots(entries: &[ProcessEntry]) -> HashSet<u32> {
+        let Some(map) = EXTERNAL_GAME_PIDS.get() else {
+            return HashSet::new();
+        };
+        let live_pids: HashSet<u32> = entries.iter().map(|entry| entry.pid).collect();
+        let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut active = HashSet::new();
+        guard.retain(|&pid, recorded_creation| {
+            if !live_pids.contains(&pid) {
+                return false;
+            }
+            let current_creation = query_process_creation_ticks(pid);
+            match (*recorded_creation, current_creation) {
+                (Some(expected), Some(actual)) if expected != actual => false,
+                (None, Some(actual)) => {
+                    *recorded_creation = Some(actual);
+                    active.insert(pid);
+                    true
+                }
+                _ => {
+                    active.insert(pid);
+                    true
+                }
+            }
+        });
+        active
+    }
+
+    fn expand_descendants(entries: &[ProcessEntry], seeds: HashSet<u32>) -> HashSet<u32> {
+        let mut set = seeds;
+        loop {
+            let previous = set.len();
+            for entry in entries {
+                if set.contains(&entry.parent_pid) {
+                    set.insert(entry.pid);
+                }
+            }
+            if set.len() == previous {
+                break;
+            }
+        }
+        set
+    }
+
+    fn query_process_creation_ticks(pid: u32) -> Option<u64> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut creation: FILETIME = zeroed();
+            let mut exit: FILETIME = zeroed();
+            let mut kernel: FILETIME = zeroed();
+            let mut user: FILETIME = zeroed();
+            let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            CloseHandle(handle);
+            ok.then(|| filetime_ticks(creation))
+        }
+    }
 
     pub fn restore_runtime_affinity() -> std::io::Result<Option<(usize, usize)>> {
         unsafe {
@@ -147,16 +226,16 @@ mod platform {
     }
 
     pub fn sample() -> ProcessResourceStatus {
-        sample_with(&CPU_SAMPLES)
+        sample_with(&CPU_SAMPLES).0
     }
 
-    pub fn sample_for_monitor() -> ProcessResourceStatus {
+    pub fn sample_for_monitor() -> (ProcessResourceStatus, Option<ProcessResourceGroup>) {
         sample_with(&MONITOR_CPU_SAMPLES)
     }
 
     fn sample_with(
         cpu_samples: &OnceLock<Mutex<HashMap<u32, CpuSample>>>,
-    ) -> ProcessResourceStatus {
+    ) -> (ProcessResourceStatus, Option<ProcessResourceGroup>) {
         let logical = std::thread::available_parallelism()
             .map(|value| value.get() as u32)
             .unwrap_or(1);
@@ -170,11 +249,17 @@ mod platform {
                 threads: 0,
             });
         }
+        let external_roots = active_external_game_roots(&entries);
+        let external_pids = if external_roots.is_empty() {
+            HashSet::new()
+        } else {
+            expand_descendants(&entries, external_roots)
+        };
         let mut included = HashSet::from([own_pid]);
         loop {
             let previous = included.len();
             for entry in &entries {
-                if included.contains(&entry.parent_pid) {
+                if !external_pids.contains(&entry.pid) && included.contains(&entry.parent_pid) {
                     included.insert(entry.pid);
                 }
             }
@@ -203,27 +288,50 @@ mod platform {
                 }
             }
         }
-        previous.retain(|pid, _| included.contains(pid));
+        let mut external_aggregate = Aggregate::default();
+        for entry in entries
+            .iter()
+            .filter(|entry| external_pids.contains(&entry.pid))
+        {
+            external_aggregate.pids.push(entry.pid);
+            if let Some((memory, cpu)) = inspect_process(entry.pid, now, logical, &mut previous) {
+                external_aggregate.working_set =
+                    external_aggregate.working_set.saturating_add(memory.0);
+                external_aggregate.peak_working_set =
+                    external_aggregate.peak_working_set.saturating_add(memory.1);
+                external_aggregate.private_bytes =
+                    external_aggregate.private_bytes.saturating_add(memory.2);
+                external_aggregate.measured_count += 1;
+                if let Some(cpu) = cpu {
+                    external_aggregate.cpu.push(cpu);
+                }
+            }
+        }
+        previous.retain(|pid, _| included.contains(pid) || external_pids.contains(pid));
+
+        let build_group = |role: &str, mut aggregate: Aggregate| -> ProcessResourceGroup {
+            aggregate.pids.sort_unstable();
+            let process_count = aggregate.pids.len();
+            let private_complete = aggregate.measured_count == process_count;
+            ProcessResourceGroup {
+                role: role.to_owned(),
+                process_count: process_count as u32,
+                pids: aggregate.pids,
+                cpu_percent: (!aggregate.cpu.is_empty()).then(|| aggregate.cpu.iter().sum()),
+                working_set_bytes: aggregate.working_set,
+                peak_working_set_bytes: aggregate.peak_working_set,
+                private_bytes: private_complete.then_some(aggregate.private_bytes),
+            }
+        };
 
         let role_order = ["rust", "webview", "python", "helper"];
         let groups = role_order
             .into_iter()
             .filter_map(|role| aggregates.remove(role).map(|aggregate| (role, aggregate)))
-            .map(|(role, mut aggregate)| {
-                aggregate.pids.sort_unstable();
-                let process_count = aggregate.pids.len();
-                let private_complete = aggregate.measured_count == process_count;
-                ProcessResourceGroup {
-                    role: role.to_owned(),
-                    process_count: process_count as u32,
-                    pids: aggregate.pids,
-                    cpu_percent: (!aggregate.cpu.is_empty()).then(|| aggregate.cpu.iter().sum()),
-                    working_set_bytes: aggregate.working_set,
-                    peak_working_set_bytes: aggregate.peak_working_set,
-                    private_bytes: private_complete.then_some(aggregate.private_bytes),
-                }
-            })
+            .map(|(role, aggregate)| build_group(role, aggregate))
             .collect::<Vec<_>>();
+        let external_game = (!external_aggregate.pids.is_empty())
+            .then(|| build_group("external_game", external_aggregate));
         let cpu_values = groups
             .iter()
             .filter_map(|group| group.cpu_percent)
@@ -233,7 +341,7 @@ mod platform {
             .filter_map(|group| group.private_bytes)
             .collect::<Vec<_>>();
         let approximate = groups.iter().any(|group| group.private_bytes.is_none());
-        ProcessResourceStatus {
+        let status = ProcessResourceStatus {
             captured_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             approximate,
             logical_processors: logical,
@@ -242,7 +350,8 @@ mod platform {
             total_private_bytes: (!groups.is_empty() && private_values.len() == groups.len())
                 .then(|| private_values.iter().sum()),
             groups,
-        }
+        };
+        (status, external_game)
     }
 
     pub fn monitor_details() -> serde_json::Value {
@@ -283,8 +392,9 @@ mod platform {
             "webview"
         } else if matches!(
             name.as_str(),
-            "python.exe" | "pythonw.exe" | "ai-worker.exe"
-        ) {
+            "python.exe" | "pythonw.exe" | "ai-worker.exe" | "scene-vault-ai.exe"
+        ) || name.starts_with("scene-vault-ai-")
+        {
             "python"
         } else {
             "helper"

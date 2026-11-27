@@ -24,6 +24,11 @@ use crate::{
 const PERF_DIRECTORY: &str = "perf";
 const PERF_CURRENT_FILE: &str = "perf-current.jsonl";
 const PERF_FILE_PREFIX: &str = "perf-";
+const BUILD_PROFILE: &str = if cfg!(debug_assertions) {
+    "debug"
+} else {
+    "release"
+};
 
 static GLOBAL_PERF_SERVICE: OnceLock<PerfService> = OnceLock::new();
 static PERF_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -76,6 +81,12 @@ pub fn record_event(mut record: LogRecord) {
         return;
     };
     record.timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    if record.build.is_none() {
+        record.build = Some(BUILD_PROFILE.to_owned());
+    }
+    if record.app_version.is_none() {
+        record.app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    }
     let _ = service.sender.try_send(record);
 }
 

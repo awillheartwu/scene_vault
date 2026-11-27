@@ -28,6 +28,12 @@ pub struct LogRecord {
     pub level: LogLevel,
     pub module: String,
     pub message: String,
+    /// Build profile ("debug" / "release") populated on performance records so
+    /// dev runs are not mixed into release baselines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

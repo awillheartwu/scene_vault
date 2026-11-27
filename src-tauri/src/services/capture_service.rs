@@ -2736,12 +2736,24 @@ pub(crate) async fn note_destination_state(
     item: &CaptureItem,
     state: &str,
 ) -> Result<(), AppError> {
-    sqlx::query("UPDATE capture_items SET destination_file_state = ? WHERE id = ?")
-        .bind(state)
-        .bind(&item.id)
-        .execute(pool)
-        .await?;
-    if state == "missing" {
+    if item.destination_file_state == state {
+        return Ok(());
+    }
+    let updated = sqlx::query(
+        "UPDATE capture_items
+         SET destination_file_state = ?
+         WHERE id = ?
+           AND operation_owner IS NULL
+           AND destination_path IS ?
+           AND archived_at IS ?",
+    )
+    .bind(state)
+    .bind(&item.id)
+    .bind(&item.destination_path)
+    .bind(&item.archived_at)
+    .execute(pool)
+    .await?;
+    if state == "missing" && updated.rows_affected() > 0 {
         super::archive_manifest_service::request_rebuild(&item.project_id);
     }
     Ok(())

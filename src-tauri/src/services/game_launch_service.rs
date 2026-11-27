@@ -142,13 +142,18 @@ pub async fn launch(
     };
     let executable = PathBuf::from(&selected.executable);
     let engine_root = PathBuf::from(&selected.engine_root);
-    Command::new(&executable)
+    let child = Command::new(&executable)
         .current_dir(&engine_root)
         .spawn()
         .map_err(|error| AppError::Validation(format!("启动游戏失败：{error}")))?;
+    super::process_resource_service::register_external_game_pid(child.id());
     log_service::info(
         "engine.launch",
-        format!("launched {} for project {project_id}", selected.executable),
+        format!(
+            "launched {} (pid={}) for project {project_id}",
+            selected.executable,
+            child.id()
+        ),
     );
     Ok(selected)
 }

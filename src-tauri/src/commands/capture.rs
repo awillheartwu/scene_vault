@@ -494,25 +494,29 @@ pub async fn read_capture_thumbnail(
     use tauri::Manager;
 
     let started = Instant::now();
-    let guard_started = Instant::now();
-    let _guard =
-        crate::services::capture_operation_service::lock(&state.pool, &input.capture_item_id).await;
-    crate::services::capture_operation_service::ensure_available(
-        &state.pool,
-        &input.capture_item_id,
-    )
-    .await?;
-    let guard_ms = elapsed_ms(guard_started);
-    let item_started = Instant::now();
-    let item = capture_service::get_item(&state.pool, input.capture_item_id.trim()).await?;
-    let item_ms = elapsed_ms(item_started);
+    let capture_item_id = input.capture_item_id.trim();
     let variant = input.variant.trim();
-    let generation = thumbnail_service::capture_generation(
-        variant,
-        item.processing_version,
-        item.processed_at.as_deref(),
-        item.archived_at.as_deref(),
-    );
+    // Phase 1: briefly lock the capture to take a consistent item/generation
+    // snapshot, then drop the lock before any disk or NAS I/O so slow storage
+    // cannot head-of-line block other reads or mutations on the same capture.
+    let guard_started = Instant::now();
+    let (item, generation, guard_ms, item_ms) = {
+        let _guard =
+            crate::services::capture_operation_service::lock(&state.pool, capture_item_id).await;
+        crate::services::capture_operation_service::ensure_available(&state.pool, capture_item_id)
+            .await?;
+        let guard_ms = elapsed_ms(guard_started);
+        let item_started = Instant::now();
+        let item = capture_service::get_item(&state.pool, capture_item_id).await?;
+        let item_ms = elapsed_ms(item_started);
+        let generation = thumbnail_service::capture_generation(
+            variant,
+            item.processing_version,
+            item.processed_at.as_deref(),
+            item.archived_at.as_deref(),
+        );
+        (item, generation, guard_ms, item_ms)
+    };
     let fast_started = Instant::now();
     let cached = if variant == "source" {
         None
@@ -522,6 +526,7 @@ pub async fn read_capture_thumbnail(
         None
     };
     let fast = cached.is_some();
+    let mut guard_ms = guard_ms;
     let (read, identity, validate_ms, settings_ms, thumbnail_ms) = match cached {
         Some(read) => (read, Default::default(), 0.0, 0.0, elapsed_ms(fast_started)),
         None => {
@@ -534,7 +539,7 @@ pub async fn read_capture_thumbnail(
             let settings_ms = elapsed_ms(settings_started);
             let limit_bytes = (settings.thumbnail_cache_size_mb as u64).saturating_mul(1024 * 1024);
             let thumbnail_started = Instant::now();
-            let read = thumbnail_service::read_thumbnail_timed(
+            let prepared = thumbnail_service::prepare_thumbnail_timed(
                 &cache_root,
                 &item.id,
                 variant,
@@ -543,6 +548,40 @@ pub async fn read_capture_thumbnail(
                 &generation,
             )
             .await?;
+            let read = match prepared {
+                thumbnail_service::PreparedThumbnail::Hit(read) => read,
+                thumbnail_service::PreparedThumbnail::Generated(pending) => {
+                    // Phase 2: briefly re-lock before writing local cache files
+                    // so a stale decode cannot revive or overwrite a thumbnail
+                    // after delete/reset/reprocess.
+                    let recheck_guard_started = Instant::now();
+                    let _guard = crate::services::capture_operation_service::lock(
+                        &state.pool,
+                        capture_item_id,
+                    )
+                    .await;
+                    crate::services::capture_operation_service::ensure_available(
+                        &state.pool,
+                        capture_item_id,
+                    )
+                    .await?;
+                    let current = capture_service::get_item(&state.pool, capture_item_id).await?;
+                    let current_generation = thumbnail_service::capture_generation(
+                        variant,
+                        current.processing_version,
+                        current.processed_at.as_deref(),
+                        current.archived_at.as_deref(),
+                    );
+                    let current_path = capture_service::image_path(&current, variant)?;
+                    guard_ms += elapsed_ms(recheck_guard_started);
+                    if current_generation != generation || current_path != path {
+                        return Err(AppError::Conflict(
+                            "图片状态已变化，请重新读取缩略图".to_owned(),
+                        ));
+                    }
+                    thumbnail_service::publish_prepared_thumbnail(pending).await?
+                }
+            };
             (
                 read,
                 identity,

@@ -1,4 +1,6 @@
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+#[cfg(test)]
+use std::io::ErrorKind;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -231,6 +233,21 @@ pub struct ThumbnailRead {
     pub timing: ThumbnailReadTiming,
 }
 
+/// Decoded thumbnail awaiting a brief capture-lock generation check before
+/// being published to the local cache directory.
+pub struct PendingThumbnailPublish {
+    cache: PathBuf,
+    cache_limit_bytes: u64,
+    bytes: Vec<u8>,
+    source: SourceFingerprint,
+    timing: ThumbnailReadTiming,
+}
+
+pub enum PreparedThumbnail {
+    Hit(ThumbnailRead),
+    Generated(PendingThumbnailPublish),
+}
+
 /// Reuse derived thumbnails for the stored path and production generation.
 /// The display lookup reads only the local cache pair.
 pub(crate) async fn try_read_cached_fast(
@@ -275,10 +292,163 @@ pub(crate) async fn try_read_cached_fast(
     .flatten()
 }
 
+/// Looks up or decodes a thumbnail without publishing it to the local cache.
+/// Callers can run slow disk/NAS validation and decoding without holding the
+/// per-capture mutex, then briefly lock, verify the capture generation, and
+/// call [`publish_prepared_thumbnail`].
+pub async fn prepare_thumbnail_timed(
+    root: &Path,
+    item_id: &str,
+    variant: &str,
+    source: &Path,
+    cache_limit_bytes: u64,
+    generation: &str,
+) -> Result<PreparedThumbnail, AppError> {
+    let permit_started = Instant::now();
+    let permit = generation_limit().acquire().await;
+    let permit_wait_ms = elapsed_ms(permit_started);
+    let cache = cache_path(root, item_id, variant);
+    let source = source.to_path_buf();
+    let generation = generation.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        prepare_cached_timed(&cache, &source, &generation, cache_limit_bytes, generate)
+    })
+    .await
+    .map_err(|error| AppError::Image(format!("thumbnail task failed: {error}")))?;
+    match result {
+        Ok(PreparedThumbnail::Hit(mut read)) => {
+            read.timing.permit_wait_ms = permit_wait_ms;
+            Ok(PreparedThumbnail::Hit(read))
+        }
+        Ok(PreparedThumbnail::Generated(mut pending)) => {
+            pending.timing.permit_wait_ms = permit_wait_ms;
+            Ok(PreparedThumbnail::Generated(pending))
+        }
+        Err(error) => {
+            log_service::record_event(LogRecord {
+                level: LogLevel::Warn,
+                module: "thumbnail.cache".to_owned(),
+                message: "thumbnail generation failed".to_owned(),
+                event: Some("generation_failed".to_owned()),
+                capture_item_id: Some(item_id.to_owned()),
+                outcome: Some("failed".to_owned()),
+                error_code: Some("thumbnail_generation_error".to_owned()),
+                ..Default::default()
+            });
+            Err(error)
+        }
+    }
+}
+
+/// Publishes a previously decoded thumbnail to local cache storage only.
+/// Designed to run inside a short per-capture lock after verifying the item's
+/// generation has not changed, with zero network/NAS I/O.
+pub async fn publish_prepared_thumbnail(
+    pending: PendingThumbnailPublish,
+) -> Result<ThumbnailRead, AppError> {
+    tokio::task::spawn_blocking(move || {
+        let PendingThumbnailPublish {
+            cache,
+            cache_limit_bytes,
+            bytes,
+            source,
+            mut timing,
+        } = pending;
+        let publish_started = Instant::now();
+        publish_local_pair(&cache, &source, &bytes, cache_limit_bytes)?;
+        timing.publish_ms += elapsed_ms(publish_started);
+        Ok(ThumbnailRead { bytes, timing })
+    })
+    .await
+    .map_err(|error| AppError::Image(format!("thumbnail publish task failed: {error}")))?
+}
+
+fn prepare_cached_timed(
+    cache: &Path,
+    source: &Path,
+    generation: &str,
+    cache_limit_bytes: u64,
+    decode: impl Fn(&Path) -> Result<Vec<u8>, AppError>,
+) -> Result<PreparedThumbnail, AppError> {
+    let started = Instant::now();
+    let mut timing = ThumbnailReadTiming::default();
+    let sidecar = cache.with_extension("json");
+    for _ in 0..3 {
+        let before = fingerprint(source, generation)?;
+        let cached = read_cache_metadata(&sidecar)
+            .filter(|metadata| metadata.source == before)
+            .and_then(|metadata| read_paired_thumbnail(cache, &metadata));
+        if let Some(bytes) = cached {
+            if fingerprint(source, generation)? == before {
+                timing.cache_hit = true;
+                finish_timing(&mut timing, started);
+                return Ok(PreparedThumbnail::Hit(ThumbnailRead { bytes, timing }));
+            }
+        }
+        let decode_started = Instant::now();
+        let bytes = decode(source)?;
+        timing.decode_ms += elapsed_ms(decode_started);
+        if fingerprint(source, generation)? != before {
+            continue;
+        }
+        finish_timing(&mut timing, started);
+        return Ok(PreparedThumbnail::Generated(PendingThumbnailPublish {
+            cache: cache.to_path_buf(),
+            cache_limit_bytes,
+            bytes,
+            source: before,
+            timing,
+        }));
+    }
+    Err(AppError::Image(
+        "thumbnail source changed repeatedly during generation".to_owned(),
+    ))
+}
+
+fn publish_local_pair(
+    cache: &Path,
+    source: &SourceFingerprint,
+    bytes: &[u8],
+    cache_limit_bytes: u64,
+) -> Result<(), AppError> {
+    let sidecar = cache.with_extension("json");
+    let metadata = CacheMetadata {
+        version: 2,
+        source: source.clone(),
+        thumbnail_sha256: Sha256::digest(bytes).to_vec(),
+    };
+    let parent = cache.parent().expect("thumbnail has a cache directory");
+    std::fs::create_dir_all(parent)?;
+    let temporary = cache.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let temporary_metadata = temporary.with_extension("json.tmp");
+    let publish = (|| -> Result<(), AppError> {
+        std::fs::write(&temporary, bytes)?;
+        std::fs::write(
+            &temporary_metadata,
+            serde_json::to_vec(&metadata).map_err(|error| {
+                AppError::Image(format!("cannot encode thumbnail metadata: {error}"))
+            })?,
+        )?;
+        std::fs::rename(&temporary, cache)?;
+        std::fs::rename(&temporary_metadata, &sidecar)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    let _ = std::fs::remove_file(&temporary_metadata);
+    publish?;
+    let writes = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    if writes.is_multiple_of(MAINTENANCE_INTERVAL) {
+        enforce_cache_limit(parent, cache_limit_bytes);
+    }
+    Ok(())
+}
+
 /// Pass the capture processing_version (and source/derived variant identity)
 /// here when available. Generation must change whenever derived files change.
 /// Reads the cached thumbnail, generating and publishing it on a cache miss,
 /// and reports segment timings for read-path diagnostics.
+#[cfg(test)]
 pub async fn read_thumbnail_timed(
     root: &Path,
     item_id: &str,
@@ -341,6 +511,7 @@ fn read_cached(
         .map(|(bytes, _timing)| bytes)
 }
 
+#[cfg(test)]
 fn read_cached_timed(
     cache: &Path,
     source: &Path,

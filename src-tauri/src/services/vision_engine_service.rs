@@ -588,7 +588,7 @@ pub(super) async fn invoke_process_in_mode(
     perf_log_service::debug(
         "vision.request",
         format!(
-            "request_id={request_id} mode={} action=processScreenshot outcome=ok spawn_ms={} worker_startup_ms={} worker_attempt_ms={:.3} rust_invoke_ms={:.3} rust_total_ms={:.3} processor_init_ms={} read_ms={} detect_ms={} feature_ms={} annotate_ms={} crop_ms={} write_ms={} process_total_ms={} service_total_ms={}",
+            "request_id={request_id} mode={} action=processScreenshot outcome=ok spawn_ms={} worker_startup_ms={} worker_attempt_ms={:.3} rust_invoke_ms={:.3} rust_total_ms={:.3} processor_init_ms={} read_ms={} detect_ms={} feature_ms={} annotate_ms={} crop_ms={} write_ms={} encode_write_ms={} fsync_ms={} rename_ms={} process_total_ms={} service_total_ms={}",
             metrics.mode.as_str(),
             timing_value(metrics.spawn_ms),
             timing_value(metrics.worker_startup_ms),
@@ -602,6 +602,9 @@ pub(super) async fn invoke_process_in_mode(
             timing_value(timings.and_then(|value| value.annotate_ms)),
             timing_value(timings.and_then(|value| value.crop_ms)),
             timing_value(timings.and_then(|value| value.write_ms)),
+            timing_value(timings.and_then(|value| value.encode_write_ms)),
+            timing_value(timings.and_then(|value| value.fsync_ms)),
+            timing_value(timings.and_then(|value| value.rename_ms)),
             timing_value(timings.and_then(|value| value.process_total_ms)),
             timing_value(timings.and_then(|value| value.service_total_ms)),
         ),

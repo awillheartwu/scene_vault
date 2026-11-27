@@ -77,6 +77,9 @@ class ProcessingTimings:
     annotate_ms: float = 0.0
     crop_ms: float = 0.0
     write_ms: float = 0.0
+    encode_write_ms: float = 0.0
+    fsync_ms: float = 0.0
+    rename_ms: float = 0.0
     process_total_ms: float = 0.0
     service_total_ms: float = 0.0
 
@@ -89,9 +92,19 @@ class ProcessingTimings:
             "annotateMs": self.annotate_ms,
             "cropMs": self.crop_ms,
             "writeMs": self.write_ms,
+            "encodeWriteMs": self.encode_write_ms,
+            "fsyncMs": self.fsync_ms,
+            "renameMs": self.rename_ms,
             "processTotalMs": self.process_total_ms,
             "serviceTotalMs": self.service_total_ms,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class _WriteTimings:
+    encode_write_ms: float = 0.0
+    fsync_ms: float = 0.0
+    rename_ms: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,7 +307,7 @@ class ScreenshotProcessor:
             crop_ms = _elapsed_ms(phase_started)
 
         phase_started = perf_counter()
-        _save_images_atomically(outputs)
+        write_timings = _save_images_atomically(outputs)
         write_ms = _elapsed_ms(phase_started)
         self._progress("done", 100.0)
 
@@ -321,6 +334,9 @@ class ScreenshotProcessor:
                 annotate_ms=annotate_ms,
                 crop_ms=crop_ms,
                 write_ms=write_ms,
+                encode_write_ms=write_timings.encode_write_ms,
+                fsync_ms=write_timings.fsync_ms,
+                rename_ms=write_timings.rename_ms,
                 process_total_ms=_elapsed_ms(process_started),
             ),
         )
@@ -544,11 +560,16 @@ class ScreenshotProcessor:
         )
 
 
-def _save_images_atomically(outputs: Sequence[tuple[Any, Path]]) -> None:
+def _save_images_atomically(
+    outputs: Sequence[tuple[Any, Path]],
+) -> _WriteTimings:
     """Encode all images first, then atomically replace each destination."""
 
     staged: list[tuple[Path, Path]] = []
     active_path: Path | None = None
+    encode_write_ms = 0.0
+    fsync_ms = 0.0
+    rename_ms = 0.0
     try:
         for image, output_path in outputs:
             active_path = output_path
@@ -563,13 +584,32 @@ def _save_images_atomically(outputs: Sequence[tuple[Any, Path]]) -> None:
             staged.append((temporary_path, output_path))
 
             image_format = _IMAGE_FORMATS[output_path.suffix.casefold()]
-            image.save(temporary_path, format=image_format)
+            save_kwargs: dict[str, Any] = {}
+            if image_format == "PNG":
+                # Local intermediate outputs are re-encoded and cleaned after archive;
+                # compress_level=1 keeps lossless pixels while avoiding ~700 ms/image of
+                # default zlib level-6 compression overhead on 4K screenshots.
+                save_kwargs = {"compress_level": 1, "optimize": False}
+            encode_started = perf_counter()
+            image.save(temporary_path, format=image_format, **save_kwargs)
+            encode_write_ms += (perf_counter() - encode_started) * 1000.0
+
+            fsync_started = perf_counter()
             with temporary_path.open("rb+") as file:
                 os.fsync(file.fileno())
+            fsync_ms += (perf_counter() - fsync_started) * 1000.0
 
+        rename_started = perf_counter()
         for temporary_path, output_path in staged:
             active_path = output_path
             os.replace(temporary_path, output_path)
+        if staged:
+            rename_ms = (perf_counter() - rename_started) * 1000.0
+        return _WriteTimings(
+            encode_write_ms=round(encode_write_ms, 3),
+            fsync_ms=round(fsync_ms, 3),
+            rename_ms=round(rename_ms, 3),
+        )
     except (KeyError, OSError, ValueError) as error:
         raise OutputWriteError(
             "processed image could not be written",

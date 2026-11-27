@@ -122,7 +122,8 @@ SHA-256 与 v2 sidecar 匹配。此时 `validate` 及其子项、`settings`、`p
 「检查项目文件」的归档状态或重新处理、归档的结果为准。
 
 性能日志写入独立文件（不进入应用内“历史 → 调试日志”面板，避免刷屏）：
-`%LOCALAPPDATA%\com.scenevault.desktop\logs\perf\perf-*.jsonl`（同样按大小轮转与清理）；
+`%LOCALAPPDATA%\com.scenevault.desktop\logs\perf\perf-*.jsonl`（同样按大小轮转与清理），
+每条记录自动附带 `build`（`debug`/`release`）与 `appVersion` 字段以便区分开发构建与正式基线；
 设置 → 资源与缓存 → 日志策略里的“性能日志写入独立文件”开关可以整体关闭，停止性能
 日志写入和后台资源采样；图片处理与文件保护流程继续运行。
 
@@ -153,7 +154,7 @@ pwsh -File scripts\analyze-image-timing.ps1 -Csv work\image-timing.csv
 - `app.resources / process_sample`：后台每 60 秒记录应用进程树的 CPU、Working Set、
   Peak Working Set、Private Bytes、进程数及主进程线程/句柄、累计 CPU、系统物理内存。
   CPU 按记录中的 `logicalProcessors` 归一；首次或无法测量的值为 null，采样基线与
-  资源页独立。
+  资源页独立。通过应用启动的外部游戏及其子进程排除出应用汇总，另记录在 `details.externalGame`。
 - `app.resources / storage_sample`：后台每 5 分钟核对应用自有缓存、日志、WebView2
   数据和数据库/WAL/SHM 的字节与文件数。只读、不跟随链接；不完整扫描标记
   `complete=false`，关闭开关或退出应用会中止后续遍历。

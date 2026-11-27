@@ -56,8 +56,13 @@ pub fn start(app: &AppHandle) -> Result<(), AppError> {
                     return;
                 }
                 let started = Instant::now();
-                let processes = process_resource_service::sample_for_monitor();
-                let details = process_resource_service::monitor_details();
+                let (processes, external_game) = process_resource_service::sample_for_monitor();
+                let mut details = process_resource_service::monitor_details();
+                if let (Some(group), Some(object)) = (external_game, details.as_object_mut()) {
+                    if let Ok(value) = serde_json::to_value(group) {
+                        object.insert("externalGame".to_owned(), value);
+                    }
+                }
                 if !STOPPED.load(Ordering::Relaxed) {
                     perf_log_service::record_event(LogRecord {
                         level: LogLevel::Debug,
