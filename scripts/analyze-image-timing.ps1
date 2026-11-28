@@ -10,7 +10,7 @@
 - 前端记录（module ui.capture.image）只有 durationMs，即前端观测到的读取耗时
   （invoke 往返，含 IPC 传输；不含 Blob 构建与 img 解码）。
 同时读取 load_timing、归档分段、vision.request 与 app.resources 采样。
-按环节、变体、缓存命中、结果分组输出次数、均值、P50、P90、最大值，并可导出 CSV。
+按 build、appVersion、环节、变体、缓存命中、结果分组输出次数、均值、P50、P90、最大值，并可导出 CSV。
 耗时单位为 ms，内存/缓存为 MiB，CPU 为 %，线程/句柄/文件为 count。
 
 怎么读结果：
@@ -29,6 +29,12 @@
 .PARAMETER Minutes
 只统计最近 N 分钟的记录，0 表示全部。
 
+.PARAMETER Build
+只统计指定构建（如 release、debug 或 unknown）；缺失字段归入 unknown。
+
+.PARAMETER AppVersion
+只统计指定应用版本；缺失字段归入 unknown。
+
 .PARAMETER Csv
 可选的 CSV 输出路径。
 
@@ -42,7 +48,9 @@ pwsh -File scripts\analyze-image-timing.ps1 -Csv work\image-timing.csv
 param(
     [string]$LogDirectory = (Join-Path $env:LOCALAPPDATA 'com.scenevault.desktop\logs'),
     [int]$Minutes = 0,
-    [string]$Csv = ''
+    [string]$Csv = '',
+    [string]$Build = '',
+    [string]$AppVersion = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,7 +99,7 @@ function Format-Ms([double]$value) {
     return $value.ToString('F1', $invariant)
 }
 
-$segments = @('total', 'guard', 'item', 'validate', 'settings', 'thumb', 'permit', 'lookup', 'decode', 'publish', 'read',
+$segments = @('total', 'guard', 'guard_hold', 'item', 'validate', 'settings', 'thumb', 'permit', 'lookup', 'decode', 'publish', 'read',
     'vstat', 'vread', 'vhash', 'vdb')
 $samples = @{}
 $fileCount = 0
@@ -101,9 +109,10 @@ function Add-Sample([string]$SampleScope, [string]$Group, [string]$Segment, $Val
     if ($null -eq $Value) { return }
     $number = if ($Value -is [string]) { ConvertTo-Double $Value } else { [double]$Value }
     if ($null -eq $number -or [double]::IsNaN($number) -or [double]::IsInfinity($number)) { return }
-    $key = "$SampleScope|$Group|$Segment|$Unit"
+    $key = "$recordBuild|$recordAppVersion|$SampleScope|$Group|$Segment|$Unit"
     if (-not $samples.ContainsKey($key)) {
         $samples[$key] = [pscustomobject]@{
+            Build = $recordBuild; AppVersion = $recordAppVersion
             Scope = $SampleScope; Group = $Group; Segment = $Segment; Unit = $Unit
             Values = [System.Collections.Generic.List[double]]::new()
         }
@@ -139,6 +148,10 @@ foreach ($file in $scanFiles) {
             }
             if ($stamp -lt $since) { continue }
         }
+        $recordBuild = if ([string]::IsNullOrWhiteSpace([string]$record.build)) { 'unknown' } else { [string]$record.build }
+        $recordAppVersion = if ([string]::IsNullOrWhiteSpace([string]$record.appVersion)) { 'unknown' } else { [string]$record.appVersion }
+        if ($Build -and $recordBuild -ne $Build) { continue }
+        if ($AppVersion -and $recordAppVersion -ne $AppVersion) { continue }
         $recordCount++
         $values = ConvertTo-Values ([string]$record.message)
         $variant = if ($values.ContainsKey('variant')) { $values['variant'] } else { 'unknown' }
@@ -219,6 +232,8 @@ foreach ($sample in $samples.Values) {
     $stats = Get-Stats $sample.Values
     if (-not $stats) { continue }
     $rows.Add([pscustomobject]@{
+        Build   = $sample.Build
+        AppVersion = $sample.AppVersion
         Scope   = $sample.Scope
         Group   = $sample.Group
         Segment = $sample.Segment
@@ -238,8 +253,8 @@ if ($rows.Count -eq 0) {
 
 Write-Output ''
 $rows |
-    Sort-Object Scope, Group, Segment |
-    Format-Table Scope, Group, Segment, Unit, Count,
+    Sort-Object Build, AppVersion, Scope, Group, Segment |
+    Format-Table Build, AppVersion, Scope, Group, Segment, Unit, Count,
         @{ Label = 'Mean'; Expression = { Format-Ms $_.Mean } },
         @{ Label = 'P50'; Expression = { Format-Ms $_.P50 } },
         @{ Label = 'P90'; Expression = { Format-Ms $_.P90 } },
@@ -248,6 +263,6 @@ $rows |
 Write-Output '单位见 Unit 列。client 为 invoke 往返，client_load 为前端解码/显示就绪；resources/storage 为后台采样。'
 
 if ($Csv) {
-    $rows | Sort-Object Scope, Group, Segment | Export-Csv -LiteralPath $Csv -NoTypeInformation -Encoding utf8
+    $rows | Sort-Object Build, AppVersion, Scope, Group, Segment | Export-Csv -LiteralPath $Csv -NoTypeInformation -Encoding utf8
     Write-Output ("已导出 CSV：{0}" -f $Csv)
 }

@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::io::ErrorKind;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +6,7 @@ use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedMutexGuard};
 
 use crate::{
     error::AppError,
@@ -150,7 +148,7 @@ struct SourceFingerprint {
     generation: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct CacheMetadata {
     // v2 is written only after decoding this source. v1 could adopt unrelated
     // legacy JPEGs by timestamp and cannot be treated as proven source identity.
@@ -222,10 +220,10 @@ pub struct ThumbnailReadTiming {
     pub lookup_ms: f64,
     /// Decoding the original and encoding the JPEG (cache misses only).
     pub decode_ms: f64,
-    /// Metadata build, JPEG/sidecar publication, post-publish verification and
-    /// the periodic cache-size maintenance.
+    /// Metadata build and JPEG/sidecar publication (no directory maintenance).
     pub publish_ms: f64,
     pub cache_hit: bool,
+    pub lock_hold_ms: f64,
 }
 
 pub struct ThumbnailRead {
@@ -240,12 +238,153 @@ pub struct PendingThumbnailPublish {
     cache_limit_bytes: u64,
     bytes: Vec<u8>,
     source: SourceFingerprint,
+    observed_pair: Option<CacheMetadata>,
     timing: ThumbnailReadTiming,
 }
 
 pub enum PreparedThumbnail {
     Hit(ThumbnailRead),
     Generated(PendingThumbnailPublish),
+}
+
+/// Coordinates the two short capture locks; source I/O and decoding stay outside.
+pub async fn read_capture_thumbnail(
+    app: &tauri::AppHandle,
+    pool: &sqlx::SqlitePool,
+    input: crate::models::capture::ReadCaptureImageInput,
+) -> Result<Vec<u8>, AppError> {
+    use tauri::Manager;
+
+    let started = Instant::now();
+    let capture_item_id = input.capture_item_id.trim();
+    let variant = input.variant.trim();
+    // Phase 1: briefly lock the capture to take a consistent item/generation
+    // snapshot, then drop the lock before any disk or NAS I/O so slow storage
+    // cannot head-of-line block other reads or mutations on the same capture.
+    let guard_started = Instant::now();
+    let (item, generation, guard_ms, item_ms, mut guard_hold_ms) = {
+        let _guard = crate::services::capture_operation_service::lock(pool, capture_item_id).await;
+        let guard_ms = elapsed_ms(guard_started);
+        let held_started = Instant::now();
+        crate::services::capture_operation_service::ensure_available(pool, capture_item_id).await?;
+        let item_started = Instant::now();
+        let item = capture_service::get_item(pool, capture_item_id).await?;
+        let item_ms = elapsed_ms(item_started);
+        let generation = capture_generation(
+            variant,
+            item.processing_version,
+            item.processed_at.as_deref(),
+            item.archived_at.as_deref(),
+        );
+        (
+            item,
+            generation,
+            guard_ms,
+            item_ms,
+            elapsed_ms(held_started),
+        )
+    };
+    let fast_started = Instant::now();
+    let cached = if variant == "source" {
+        None
+    } else if let Ok(root) = app.path().app_local_data_dir() {
+        try_read_cached_fast(&root, &item, variant, &generation).await
+    } else {
+        None
+    };
+    let fast = cached.is_some();
+    let mut guard_ms = guard_ms;
+    let (read, identity, validate_ms, settings_ms, thumbnail_ms) = match cached {
+        Some(read) => (read, Default::default(), 0.0, 0.0, elapsed_ms(fast_started)),
+        None => {
+            let validate_started = Instant::now();
+            let (path, identity) =
+                capture_service::readable_capture_path(pool, &item, variant).await?;
+            let validate_ms = elapsed_ms(validate_started);
+            let cache_root = app.path().app_local_data_dir()?;
+            let settings_started = Instant::now();
+            let settings = crate::services::app_settings_service::get(pool).await?;
+            let settings_ms = elapsed_ms(settings_started);
+            let limit_bytes = (settings.thumbnail_cache_size_mb as u64).saturating_mul(1024 * 1024);
+            let thumbnail_started = Instant::now();
+            let prepared = prepare_thumbnail_timed(
+                &cache_root,
+                &item.id,
+                variant,
+                &path,
+                limit_bytes,
+                &generation,
+            )
+            .await?;
+            let read = match prepared {
+                PreparedThumbnail::Hit(read) => read,
+                PreparedThumbnail::Generated(pending) => {
+                    // Phase 2: briefly re-lock before writing local cache files
+                    // so a stale decode cannot revive or overwrite a thumbnail
+                    // after delete/reset/reprocess.
+                    let recheck_guard_started = Instant::now();
+                    let guard =
+                        crate::services::capture_operation_service::lock(pool, capture_item_id)
+                            .await;
+                    guard_ms += elapsed_ms(recheck_guard_started);
+                    let held_started = Instant::now();
+                    crate::services::capture_operation_service::ensure_available(
+                        pool,
+                        capture_item_id,
+                    )
+                    .await?;
+                    let current = capture_service::get_item(pool, capture_item_id).await?;
+                    let current_generation = capture_generation(
+                        variant,
+                        current.processing_version,
+                        current.processed_at.as_deref(),
+                        current.archived_at.as_deref(),
+                    );
+                    let current_path = capture_service::image_path(&current, variant)?;
+                    if current_generation != generation || current_path != path {
+                        return Err(AppError::Conflict(
+                            "图片状态已变化，请重新读取缩略图".to_owned(),
+                        ));
+                    }
+                    publish_prepared_thumbnail(pending, guard, held_started).await?
+                }
+            };
+            (
+                read,
+                identity,
+                validate_ms,
+                settings_ms,
+                elapsed_ms(thumbnail_started),
+            )
+        }
+    };
+    let total_ms = elapsed_ms(started);
+    let timing = read.timing;
+    guard_hold_ms += timing.lock_hold_ms;
+    super::perf_log_service::record_event(LogRecord {
+        level: LogLevel::Debug,
+        module: "capture.image".to_owned(),
+        message: format!(
+            "variant={variant} kind=thumb bytes={} total={total_ms:.1} guard={guard_ms:.1} guard_hold={guard_hold_ms:.1} item={item_ms:.1} validate={validate_ms:.1} vstat={:.1} vread={:.1} vhash={:.1} vdb={:.1} settings={settings_ms:.1} thumb={thumbnail_ms:.1} permit={:.1} lookup={:.1} decode={:.1} publish={:.1} hit={} fast={fast}",
+            read.bytes.len(),
+            identity.stat_ms,
+            identity.read_ms,
+            identity.hash_ms,
+            identity.db_ms,
+            timing.permit_wait_ms,
+            timing.lookup_ms,
+            timing.decode_ms,
+            timing.publish_ms,
+            timing.cache_hit,
+        ),
+        event: Some("read_timing".to_owned()),
+        operation_id: Some("read_capture_thumbnail".to_owned()),
+        capture_item_id: Some(item.id),
+        outcome: Some("ok".to_owned()),
+        duration_ms: Some(total_ms),
+        ..Default::default()
+    });
+    Ok(read.bytes)
 }
 
 /// Reuse derived thumbnails for the stored path and production generation.
@@ -344,24 +483,74 @@ pub async fn prepare_thumbnail_timed(
 /// Publishes a previously decoded thumbnail to local cache storage only.
 /// Designed to run inside a short per-capture lock after verifying the item's
 /// generation has not changed, with zero network/NAS I/O.
-pub async fn publish_prepared_thumbnail(
+async fn publish_prepared_thumbnail(
     pending: PendingThumbnailPublish,
+    guard: OwnedMutexGuard<()>,
+    held_started: Instant,
 ) -> Result<ThumbnailRead, AppError> {
     tokio::task::spawn_blocking(move || {
-        let PendingThumbnailPublish {
-            cache,
-            cache_limit_bytes,
-            bytes,
-            source,
-            mut timing,
-        } = pending;
-        let publish_started = Instant::now();
-        publish_local_pair(&cache, &source, &bytes, cache_limit_bytes)?;
-        timing.publish_ms += elapsed_ms(publish_started);
-        Ok(ThumbnailRead { bytes, timing })
+        // The blocking writer owns the lock even if its async waiter is cancelled.
+        let cache = pending.cache.clone();
+        let limit = pending.cache_limit_bytes;
+        let result = publish_pending(pending);
+        let lock_hold_ms = elapsed_ms(held_started);
+        drop(guard);
+        result.map(|(mut read, published)| {
+            read.timing.lock_hold_ms = lock_hold_ms;
+            if published {
+                schedule_maintenance(&cache, limit);
+            }
+            read
+        })
     })
     .await
     .map_err(|error| AppError::Image(format!("thumbnail publish task failed: {error}")))?
+}
+
+fn publish_pending(pending: PendingThumbnailPublish) -> Result<(ThumbnailRead, bool), AppError> {
+    let PendingThumbnailPublish {
+        cache,
+        bytes,
+        source,
+        observed_pair,
+        mut timing,
+        ..
+    } = pending;
+    let started = Instant::now();
+    // Protect pairs published during decoding, while allowing a cache pair
+    // already stale before decoding to be replaced.
+    if let Some(metadata) = read_cache_metadata(&cache.with_extension("json")).filter(|metadata| {
+        metadata.source.path == source.path
+            && metadata.source.generation == source.generation
+            && observed_pair.as_ref() != Some(metadata)
+    }) {
+        if let Some(existing) = read_paired_thumbnail(&cache, &metadata) {
+            timing.publish_ms += elapsed_ms(started);
+            let read = ThumbnailRead {
+                bytes: if metadata.source == source {
+                    existing
+                } else {
+                    bytes
+                },
+                timing,
+            };
+            return Ok((read, false));
+        }
+    }
+    publish_local_pair(&cache, &source, &bytes)?;
+    timing.publish_ms += elapsed_ms(started);
+    Ok((ThumbnailRead { bytes, timing }, true))
+}
+
+fn schedule_maintenance(cache: &Path, limit_bytes: u64) {
+    let writes = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+    if writes.is_multiple_of(MAINTENANCE_INTERVAL) {
+        let parent = cache
+            .parent()
+            .expect("thumbnail has a cache directory")
+            .to_owned();
+        tokio::task::spawn_blocking(move || enforce_cache_limit(&parent, limit_bytes));
+    }
 }
 
 fn prepare_cached_timed(
@@ -377,15 +566,26 @@ fn prepare_cached_timed(
     for _ in 0..3 {
         let before = fingerprint(source, generation)?;
         let cached = read_cache_metadata(&sidecar)
-            .filter(|metadata| metadata.source == before)
-            .and_then(|metadata| read_paired_thumbnail(cache, &metadata));
-        if let Some(bytes) = cached {
-            if fingerprint(source, generation)? == before {
+            .filter(|metadata| {
+                metadata.source.path == source && metadata.source.generation == generation
+            })
+            .and_then(|metadata| {
+                let bytes = read_paired_thumbnail(cache, &metadata)?;
+                Some((metadata, bytes))
+            });
+        let observed_pair = if let Some((metadata, bytes)) = cached {
+            if metadata.source == before {
+                if fingerprint(source, generation)? != before {
+                    continue;
+                }
                 timing.cache_hit = true;
                 finish_timing(&mut timing, started);
                 return Ok(PreparedThumbnail::Hit(ThumbnailRead { bytes, timing }));
             }
-        }
+            Some(metadata)
+        } else {
+            None
+        };
         let decode_started = Instant::now();
         let bytes = decode(source)?;
         timing.decode_ms += elapsed_ms(decode_started);
@@ -398,6 +598,7 @@ fn prepare_cached_timed(
             cache_limit_bytes,
             bytes,
             source: before,
+            observed_pair,
             timing,
         }));
     }
@@ -410,7 +611,6 @@ fn publish_local_pair(
     cache: &Path,
     source: &SourceFingerprint,
     bytes: &[u8],
-    cache_limit_bytes: u64,
 ) -> Result<(), AppError> {
     let sidecar = cache.with_extension("json");
     let metadata = CacheMetadata {
@@ -437,10 +637,6 @@ fn publish_local_pair(
     let _ = std::fs::remove_file(&temporary);
     let _ = std::fs::remove_file(&temporary_metadata);
     publish?;
-    let writes = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-    if writes.is_multiple_of(MAINTENANCE_INTERVAL) {
-        enforce_cache_limit(parent, cache_limit_bytes);
-    }
     Ok(())
 }
 
@@ -457,38 +653,24 @@ pub async fn read_thumbnail_timed(
     cache_limit_bytes: u64,
     generation: &str,
 ) -> Result<ThumbnailRead, AppError> {
-    // Hold the permit through publication, including if the async caller is
-    // cancelled while the blocking decoder finishes. No late writer can pair
-    // an old JPEG with another request's metadata.
-    let permit_started = Instant::now();
-    let permit = generation_limit().acquire().await;
-    let permit_wait_ms = elapsed_ms(permit_started);
-    let cache = cache_path(root, item_id, variant);
-    let source = source.to_path_buf();
-    let generation = generation.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        read_cached_timed(&cache, &source, &generation, cache_limit_bytes, generate)
-    })
-    .await
-    .map_err(|error| AppError::Image(format!("thumbnail task failed: {error}")))?;
-    match result {
-        Ok((bytes, mut timing)) => {
-            timing.permit_wait_ms = permit_wait_ms;
-            Ok(ThumbnailRead { bytes, timing })
-        }
-        Err(error) => {
-            log_service::record_event(LogRecord {
-                level: LogLevel::Warn,
-                module: "thumbnail.cache".to_owned(),
-                message: "thumbnail generation failed".to_owned(),
-                event: Some("generation_failed".to_owned()),
-                capture_item_id: Some(item_id.to_owned()),
-                outcome: Some("failed".to_owned()),
-                error_code: Some("thumbnail_generation_error".to_owned()),
-                ..Default::default()
-            });
-            Err(error)
+    match prepare_thumbnail_timed(
+        root,
+        item_id,
+        variant,
+        source,
+        cache_limit_bytes,
+        generation,
+    )
+    .await?
+    {
+        PreparedThumbnail::Hit(read) => Ok(read),
+        PreparedThumbnail::Generated(pending) => {
+            tokio::task::spawn_blocking(move || publish_pending(pending))
+                .await
+                .map_err(|error| {
+                    AppError::Image(format!("thumbnail publish task failed: {error}"))
+                })?
+                .map(|(read, _)| read)
         }
     }
 }
@@ -519,80 +701,11 @@ fn read_cached_timed(
     cache_limit_bytes: u64,
     decode: impl Fn(&Path) -> Result<Vec<u8>, AppError>,
 ) -> Result<(Vec<u8>, ThumbnailReadTiming), AppError> {
-    let started = Instant::now();
-    let mut timing = ThumbnailReadTiming::default();
-    let sidecar = cache.with_extension("json");
-    for _ in 0..3 {
-        let before = fingerprint(source, generation)?;
-        let cached = read_cache_metadata(&sidecar)
-            .filter(|metadata| metadata.source == before)
-            .and_then(|metadata| read_paired_thumbnail(cache, &metadata));
-        if let Some(bytes) = cached {
-            if fingerprint(source, generation)? == before {
-                timing.cache_hit = true;
-                finish_timing(&mut timing, started);
-                return Ok((bytes, timing));
-            }
-        }
-        // Unproven old caches are regenerated lazily on first visible use.
-        // Neither timestamps nor an empty generation prove source association.
-        let decode_started = Instant::now();
-        let bytes = decode(source)?;
-        timing.decode_ms += elapsed_ms(decode_started);
-        if fingerprint(source, generation)? != before {
-            continue;
-        }
-        let publish_started = Instant::now();
-        let metadata = CacheMetadata {
-            version: 2,
-            source: before,
-            thumbnail_sha256: Sha256::digest(&bytes).to_vec(),
-        };
-        let parent = cache.parent().expect("thumbnail has a cache directory");
-        std::fs::create_dir_all(parent)?;
-        let temporary = cache.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let temporary_metadata = temporary.with_extension("json.tmp");
-        let publish = (|| -> Result<(), AppError> {
-            std::fs::write(&temporary, &bytes)?;
-            std::fs::write(
-                &temporary_metadata,
-                serde_json::to_vec(&metadata).map_err(|error| {
-                    AppError::Image(format!("cannot encode thumbnail metadata: {error}"))
-                })?,
-            )?;
-            std::fs::rename(&temporary, cache)?;
-            std::fs::rename(&temporary_metadata, &sidecar)?;
-            Ok(())
-        })();
-        let _ = std::fs::remove_file(&temporary);
-        let _ = std::fs::remove_file(&temporary_metadata);
-        publish?;
-        let after = fingerprint(source, generation);
-        if !matches!(&after, Ok(fingerprint) if fingerprint == &metadata.source) {
-            // A later display lookup can trust the pair without opening the source.
-            // Invalidate this publication before retrying or returning the I/O error.
-            if let Err(error) = std::fs::remove_file(&sidecar) {
-                if error.kind() != ErrorKind::NotFound {
-                    // Break the pair if the sidecar cannot be removed.
-                    let _ = std::fs::remove_file(cache);
-                    return Err(error.into());
-                }
-            }
-            timing.publish_ms += elapsed_ms(publish_started);
-            after?;
-            continue;
-        }
-        let writes = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-        if writes.is_multiple_of(MAINTENANCE_INTERVAL) {
-            enforce_cache_limit(parent, cache_limit_bytes);
-        }
-        timing.publish_ms += elapsed_ms(publish_started);
-        finish_timing(&mut timing, started);
-        return Ok((bytes, timing));
-    }
-    Err(AppError::Image(
-        "thumbnail source changed repeatedly during generation".to_owned(),
-    ))
+    let read = match prepare_cached_timed(cache, source, generation, cache_limit_bytes, decode)? {
+        PreparedThumbnail::Hit(read) => read,
+        PreparedThumbnail::Generated(pending) => publish_pending(pending)?.0,
+    };
+    Ok((read.bytes, read.timing))
 }
 
 /// One-time relocation: earlier builds kept the thumbnail cache next to the
@@ -659,7 +772,7 @@ pub fn enforce_cache_limit(dir: &Path, limit_bytes: u64) {
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let path = entry.path();
-            if !path.is_file() {
+            if path.extension().is_some_and(|ext| ext == "tmp") || !path.is_file() {
                 return None;
             }
             // Reset/deletion in older callers only removes the deterministic

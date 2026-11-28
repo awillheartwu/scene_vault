@@ -146,7 +146,7 @@ pub async fn launch(
         .current_dir(&engine_root)
         .spawn()
         .map_err(|error| AppError::Validation(format!("启动游戏失败：{error}")))?;
-    super::process_resource_service::register_external_game_pid(child.id());
+    super::process_resource_service::register_external_game(&child);
     log_service::info(
         "engine.launch",
         format!(

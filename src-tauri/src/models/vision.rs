@@ -24,6 +24,13 @@ pub struct BundledFont {
     pub path: String,
 }
 
+/// Per-request output options, derived from the effective archive policy.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VisionOutputOptions {
+    /// None preserves Pillow's level 6; explicit levels must be in 0..=9.
+    pub png_compress_level: Option<u8>,
+}
+
 /// Tunable Python vision parameters, stored under `capture.processing`.
 /// Every field is optional: unset fields keep the Python-side defaults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

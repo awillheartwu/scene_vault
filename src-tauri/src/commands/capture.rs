@@ -463,7 +463,8 @@ pub async fn read_capture_image(
     let item_ms = elapsed_ms(item_started);
     let variant = input.variant.trim();
     let validate_started = Instant::now();
-    let (path, identity) = readable_capture_path(&state.pool, &item, variant).await?;
+    let (path, identity) =
+        capture_service::readable_capture_path(&state.pool, &item, variant).await?;
     let validate_ms = elapsed_ms(validate_started);
     let read_started = Instant::now();
     let bytes = tokio::fs::read(path).await?;
@@ -491,127 +492,8 @@ pub async fn read_capture_thumbnail(
     state: State<'_, AppState>,
     input: ReadCaptureImageInput,
 ) -> Result<tauri::ipc::Response, AppError> {
-    use tauri::Manager;
-
-    let started = Instant::now();
-    let capture_item_id = input.capture_item_id.trim();
-    let variant = input.variant.trim();
-    // Phase 1: briefly lock the capture to take a consistent item/generation
-    // snapshot, then drop the lock before any disk or NAS I/O so slow storage
-    // cannot head-of-line block other reads or mutations on the same capture.
-    let guard_started = Instant::now();
-    let (item, generation, guard_ms, item_ms) = {
-        let _guard =
-            crate::services::capture_operation_service::lock(&state.pool, capture_item_id).await;
-        crate::services::capture_operation_service::ensure_available(&state.pool, capture_item_id)
-            .await?;
-        let guard_ms = elapsed_ms(guard_started);
-        let item_started = Instant::now();
-        let item = capture_service::get_item(&state.pool, capture_item_id).await?;
-        let item_ms = elapsed_ms(item_started);
-        let generation = thumbnail_service::capture_generation(
-            variant,
-            item.processing_version,
-            item.processed_at.as_deref(),
-            item.archived_at.as_deref(),
-        );
-        (item, generation, guard_ms, item_ms)
-    };
-    let fast_started = Instant::now();
-    let cached = if variant == "source" {
-        None
-    } else if let Ok(root) = app.path().app_local_data_dir() {
-        thumbnail_service::try_read_cached_fast(&root, &item, variant, &generation).await
-    } else {
-        None
-    };
-    let fast = cached.is_some();
-    let mut guard_ms = guard_ms;
-    let (read, identity, validate_ms, settings_ms, thumbnail_ms) = match cached {
-        Some(read) => (read, Default::default(), 0.0, 0.0, elapsed_ms(fast_started)),
-        None => {
-            let validate_started = Instant::now();
-            let (path, identity) = readable_capture_path(&state.pool, &item, variant).await?;
-            let validate_ms = elapsed_ms(validate_started);
-            let cache_root = app.path().app_local_data_dir()?;
-            let settings_started = Instant::now();
-            let settings = crate::services::app_settings_service::get(&state.pool).await?;
-            let settings_ms = elapsed_ms(settings_started);
-            let limit_bytes = (settings.thumbnail_cache_size_mb as u64).saturating_mul(1024 * 1024);
-            let thumbnail_started = Instant::now();
-            let prepared = thumbnail_service::prepare_thumbnail_timed(
-                &cache_root,
-                &item.id,
-                variant,
-                &path,
-                limit_bytes,
-                &generation,
-            )
-            .await?;
-            let read = match prepared {
-                thumbnail_service::PreparedThumbnail::Hit(read) => read,
-                thumbnail_service::PreparedThumbnail::Generated(pending) => {
-                    // Phase 2: briefly re-lock before writing local cache files
-                    // so a stale decode cannot revive or overwrite a thumbnail
-                    // after delete/reset/reprocess.
-                    let recheck_guard_started = Instant::now();
-                    let _guard = crate::services::capture_operation_service::lock(
-                        &state.pool,
-                        capture_item_id,
-                    )
-                    .await;
-                    crate::services::capture_operation_service::ensure_available(
-                        &state.pool,
-                        capture_item_id,
-                    )
-                    .await?;
-                    let current = capture_service::get_item(&state.pool, capture_item_id).await?;
-                    let current_generation = thumbnail_service::capture_generation(
-                        variant,
-                        current.processing_version,
-                        current.processed_at.as_deref(),
-                        current.archived_at.as_deref(),
-                    );
-                    let current_path = capture_service::image_path(&current, variant)?;
-                    guard_ms += elapsed_ms(recheck_guard_started);
-                    if current_generation != generation || current_path != path {
-                        return Err(AppError::Conflict(
-                            "图片状态已变化，请重新读取缩略图".to_owned(),
-                        ));
-                    }
-                    thumbnail_service::publish_prepared_thumbnail(pending).await?
-                }
-            };
-            (
-                read,
-                identity,
-                validate_ms,
-                settings_ms,
-                elapsed_ms(thumbnail_started),
-            )
-        }
-    };
-    let total_ms = elapsed_ms(started);
-    let timing = read.timing;
-    log_image_read_timing(
-        "read_capture_thumbnail",
-        &item.id,
-        format!(
-            "variant={variant} kind=thumb bytes={} total={total_ms:.1} guard={guard_ms:.1} item={item_ms:.1} validate={validate_ms:.1} vstat={:.1} vread={:.1} vhash={:.1} vdb={:.1} settings={settings_ms:.1} thumb={thumbnail_ms:.1} permit={:.1} lookup={:.1} decode={:.1} publish={:.1} hit={} fast={fast}",
-            read.bytes.len(),
-            identity.stat_ms,
-            identity.read_ms,
-            identity.hash_ms,
-            identity.db_ms,
-            timing.permit_wait_ms,
-            timing.lookup_ms,
-            timing.decode_ms,
-            timing.publish_ms,
-            timing.cache_hit,
-        ),
-        total_ms,
-    );
-    Ok(tauri::ipc::Response::new(read.bytes))
+    let bytes = thumbnail_service::read_capture_thumbnail(&app, &state.pool, input).await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// One debug record per successful image read. Aggregate the JSONL log with
@@ -628,35 +510,6 @@ fn log_image_read_timing(operation: &str, capture_item_id: &str, message: String
         outcome: Some("ok".to_owned()),
         ..Default::default()
     });
-}
-
-async fn readable_capture_path(
-    pool: &sqlx::SqlitePool,
-    item: &CaptureItem,
-    variant: &str,
-) -> Result<(std::path::PathBuf, capture_service::SourceIdentityTiming), AppError> {
-    if variant == "source" {
-        return capture_service::validate_source_for_display_timed(pool, item).await;
-    }
-    let path = capture_service::image_path(item, variant)?;
-    if variant != "destination" {
-        return Ok((path, capture_service::SourceIdentityTiming::default()));
-    }
-    match tokio::fs::metadata(&path).await {
-        Ok(metadata) if metadata.is_file() => {
-            capture_service::note_destination_state(pool, item, "available").await?;
-            Ok((path, capture_service::SourceIdentityTiming::default()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            capture_service::note_destination_state(pool, item, "missing").await?;
-            Err(AppError::NotFound("capture destination image".to_owned()))
-        }
-        Ok(_) => Err(AppError::NotFound("capture destination image".to_owned())),
-        Err(error) => {
-            capture_service::note_destination_state(pool, item, "unavailable").await?;
-            Err(error.into())
-        }
-    }
 }
 
 #[tauri::command]

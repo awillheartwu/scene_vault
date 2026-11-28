@@ -307,7 +307,7 @@ class ScreenshotProcessor:
             crop_ms = _elapsed_ms(phase_started)
 
         phase_started = perf_counter()
-        write_timings = _save_images_atomically(outputs)
+        write_timings = _save_images_atomically(outputs, self.request.png_compress_level)
         write_ms = _elapsed_ms(phase_started)
         self._progress("done", 100.0)
 
@@ -562,6 +562,7 @@ class ScreenshotProcessor:
 
 def _save_images_atomically(
     outputs: Sequence[tuple[Any, Path]],
+    png_compress_level: int | None = None,
 ) -> _WriteTimings:
     """Encode all images first, then atomically replace each destination."""
 
@@ -586,10 +587,9 @@ def _save_images_atomically(
             image_format = _IMAGE_FORMATS[output_path.suffix.casefold()]
             save_kwargs: dict[str, Any] = {}
             if image_format == "PNG":
-                # Local intermediate outputs are re-encoded and cleaned after archive;
-                # compress_level=1 keeps lossless pixels while avoiding ~700 ms/image of
-                # default zlib level-6 compression overhead on 4K screenshots.
-                save_kwargs = {"compress_level": 1, "optimize": False}
+                # Keep Pillow's default for outputs that may be copied to NAS.
+                level = 6 if png_compress_level is None else png_compress_level
+                save_kwargs = {"compress_level": level, "optimize": False}
             encode_started = perf_counter()
             image.save(temporary_path, format=image_format, **save_kwargs)
             encode_write_ms += (perf_counter() - encode_started) * 1000.0

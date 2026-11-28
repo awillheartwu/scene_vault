@@ -2728,29 +2728,57 @@ pub(crate) async fn record_failure(
     Ok(())
 }
 
-/// Records the archive state observed while reading a capture file.
-/// A file that disappeared also changes what the rating manifest may advertise,
-/// so that case schedules a debounced rebuild; a present file does not.
+/// Resolves a display path and records observed destination availability.
+pub(crate) async fn readable_capture_path(
+    pool: &SqlitePool,
+    item: &CaptureItem,
+    variant: &str,
+) -> Result<(PathBuf, SourceIdentityTiming), AppError> {
+    if variant == "source" {
+        return validate_source_for_display_timed(pool, item).await;
+    }
+    let path = image_path(item, variant)?;
+    if variant != "destination" {
+        return Ok((path, SourceIdentityTiming::default()));
+    }
+    match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => {
+            note_destination_state(pool, item, "available").await?;
+            Ok((path, SourceIdentityTiming::default()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            note_destination_state(pool, item, "missing").await?;
+            Err(AppError::NotFound("capture destination image".to_owned()))
+        }
+        Ok(_) => Err(AppError::NotFound("capture destination image".to_owned())),
+        Err(error) => {
+            note_destination_state(pool, item, "unavailable").await?;
+            Err(error.into())
+        }
+    }
+}
+
+/// Records current archive state only if path, generation and ownership still match.
+/// Only a newly missing destination schedules a debounced manifest rebuild.
 pub(crate) async fn note_destination_state(
     pool: &SqlitePool,
     item: &CaptureItem,
     state: &str,
 ) -> Result<(), AppError> {
-    if item.destination_file_state == state {
-        return Ok(());
-    }
     let updated = sqlx::query(
         "UPDATE capture_items
          SET destination_file_state = ?
          WHERE id = ?
            AND operation_owner IS NULL
            AND destination_path IS ?
-           AND archived_at IS ?",
+           AND archived_at IS ?
+           AND destination_file_state != ?",
     )
     .bind(state)
     .bind(&item.id)
     .bind(&item.destination_path)
     .bind(&item.archived_at)
+    .bind(state)
     .execute(pool)
     .await?;
     if state == "missing" && updated.rows_affected() > 0 {

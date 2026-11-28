@@ -448,6 +448,13 @@ async fn process_item(
         );
     }) as vision_engine_service::ProgressCallback);
     let roi = super::capture_roi_service::get(pool, &item.id).await?;
+    let archive_spec =
+        super::archive_output_settings_service::resolve_spec_for_project(pool, &item.project_id)
+            .await?;
+    let output_options = crate::models::vision::VisionOutputOptions {
+        // keep/png can copy these PNGs unchanged, even with a size policy.
+        png_compress_level: matches!(archive_spec.format.as_str(), "jpeg" | "webp").then_some(1),
+    };
     let response = vision_engine_service::process_screenshot_with_roi(
         settings,
         &PathBuf::from(&item.source_path),
@@ -458,6 +465,7 @@ async fn process_item(
         progress,
         roi.as_ref(),
         &item.face_detection_mode,
+        output_options,
     )
     .await?;
 

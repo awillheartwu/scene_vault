@@ -142,6 +142,11 @@ python\.venv\Scripts\python.exe python\tools\benchmark_worker.py `
   `sfaceModelPath` 时提取特征；ArcFace 必须提供 `arcfaceModelPath`。
 - 输出支持 PNG、JPEG、WebP 和 BMP。
 
+`processScreenshot.payload` 支持可选的 `pngCompressLevel`（整数 0–9）；省略或 null 使用
+Pillow 默认的 6。仅影响 PNG 输出，仍保留 fsync 与原子重命名。Rust 仅在有效归档格式为
+JPEG/WebP、确定会重编码时传 1；可能直接复制到归档的 keep/png 策略保持默认值。
+旧引擎若明确拒绝这个未知字段，Rust 会省略该字段并重试一次。
+
 ### 可选主脸选择区域 faceRoi
 
 协议版本仍为 `1`。`processScreenshot.payload` 可添加独立的 `faceRoi` 字段：

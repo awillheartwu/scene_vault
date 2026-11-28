@@ -19,8 +19,8 @@ pub fn restore_dev_runtime_affinity() -> std::io::Result<Option<(usize, usize)>>
     }
 }
 
-pub fn register_external_game_pid(pid: u32) {
-    platform::register_external_game_pid(pid);
+pub fn register_external_game(child: &std::process::Child) {
+    platform::register_external_game(child);
 }
 
 pub fn sample() -> ProcessResourceStatus {
@@ -39,7 +39,7 @@ pub fn monitor_details() -> serde_json::Value {
 mod platform {
     use super::*;
 
-    pub fn register_external_game_pid(_pid: u32) {}
+    pub fn register_external_game(_child: &std::process::Child) {}
 
     pub fn sample_for_monitor() -> (ProcessResourceStatus, Option<ProcessResourceGroup>) {
         (sample(), None)
@@ -77,12 +77,16 @@ mod platform {
     use std::{
         collections::{BTreeMap, HashMap, HashSet},
         mem::{size_of, zeroed},
+        os::windows::io::AsRawHandle,
         sync::{Mutex, OnceLock},
         time::Instant,
     };
 
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE},
+        Foundation::{
+            CloseHandle, GetLastError, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -94,7 +98,9 @@ mod platform {
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::{
                 GetCurrentProcess, GetProcessAffinityMask, GetProcessHandleCount, GetProcessTimes,
-                OpenProcess, SetProcessAffinityMask, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+                OpenProcess, SetProcessAffinityMask, WaitForSingleObject,
+                PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                PROCESS_VM_READ,
             },
         },
     };
@@ -130,54 +136,87 @@ mod platform {
     static MONITOR_CPU_SAMPLES: OnceLock<Mutex<HashMap<u32, CpuSample>>> = OnceLock::new();
     /// PIDs of external games launched via `game_launch_service`, paired with
     /// their Windows creation timestamp to guard against PID reuse.
-    static EXTERNAL_GAME_PIDS: OnceLock<Mutex<HashMap<u32, Option<u64>>>> = OnceLock::new();
+    static EXTERNAL_GAME_PIDS: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
 
-    pub fn register_external_game_pid(pid: u32) {
-        if pid == 0 {
+    pub fn register_external_game(child: &std::process::Child) {
+        // Use the original Child handle: reopening by PID could identify a
+        // replacement process after a very short-lived launcher has exited.
+        let Some(creation) = creation_ticks_from_handle(child.as_raw_handle()) else {
             return;
-        }
-        let creation = query_process_creation_ticks(pid);
+        };
         let map = EXTERNAL_GAME_PIDS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(pid, creation);
+        map.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child.id(), creation);
     }
 
-    fn active_external_game_roots(entries: &[ProcessEntry]) -> HashSet<u32> {
-        let Some(map) = EXTERNAL_GAME_PIDS.get() else {
-            return HashSet::new();
-        };
+    fn external_game_snapshot() -> HashMap<u32, u64> {
+        EXTERNAL_GAME_PIDS
+            .get()
+            .map(|map| map.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .unwrap_or_default()
+    }
+
+    fn active_external_game_roots(
+        entries: &[ProcessEntry],
+        frozen: &HashMap<u32, u64>,
+    ) -> HashSet<u32> {
         let live_pids: HashSet<u32> = entries.iter().map(|entry| entry.pid).collect();
-        let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut active = HashSet::new();
-        guard.retain(|&pid, recorded_creation| {
+        let mut stale = Vec::new();
+        // All Windows queries run outside the registration mutex.
+        for (&pid, &expected) in frozen {
             if !live_pids.contains(&pid) {
-                return false;
+                stale.push((pid, expected));
+                continue;
             }
-            let current_creation = query_process_creation_ticks(pid);
-            match (*recorded_creation, current_creation) {
-                (Some(expected), Some(actual)) if expected != actual => false,
-                (None, Some(actual)) => {
-                    *recorded_creation = Some(actual);
+            match query_process_identity(pid) {
+                Some((actual, true)) if actual == expected => {
                     active.insert(pid);
-                    true
                 }
-                _ => {
-                    active.insert(pid);
-                    true
+                Some(_) => stale.push((pid, expected)),
+                // Access failure is not proof of exit or identity. Keep the
+                // registration for a later sample, but never exclude this PID.
+                None => {}
+            }
+        }
+        if let Some(map) = EXTERNAL_GAME_PIDS.get() {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            for (pid, expected) in stale {
+                if guard.get(&pid) == Some(&expected) {
+                    guard.remove(&pid);
                 }
             }
-        });
+        }
         active
     }
 
-    fn expand_descendants(entries: &[ProcessEntry], seeds: HashSet<u32>) -> HashSet<u32> {
+    fn expand_descendants(
+        entries: &[ProcessEntry],
+        seeds: HashSet<u32>,
+        excluded: &HashSet<u32>,
+    ) -> HashSet<u32> {
         let mut set = seeds;
+        let mut creation = HashMap::new();
         loop {
             let previous = set.len();
             for entry in entries {
-                if set.contains(&entry.parent_pid) {
-                    set.insert(entry.pid);
+                if set.contains(&entry.pid)
+                    || excluded.contains(&entry.pid)
+                    || !set.contains(&entry.parent_pid)
+                {
+                    continue;
                 }
+                let parent = *creation.entry(entry.parent_pid).or_insert_with(|| {
+                    query_process_identity(entry.parent_pid).map(|(ticks, _)| ticks)
+                });
+                let child = *creation
+                    .entry(entry.pid)
+                    .or_insert_with(|| query_process_identity(entry.pid).map(|(ticks, _)| ticks));
+                if matches!((parent, child), (Some(parent), Some(child)) if child < parent) {
+                    continue;
+                }
+                set.insert(entry.pid);
             }
             if set.len() == previous {
                 break;
@@ -186,19 +225,39 @@ mod platform {
         set
     }
 
-    fn query_process_creation_ticks(pid: u32) -> Option<u64> {
+    fn creation_ticks_from_handle(handle: HANDLE) -> Option<u64> {
         unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return None;
-            }
             let mut creation: FILETIME = zeroed();
             let mut exit: FILETIME = zeroed();
             let mut kernel: FILETIME = zeroed();
             let mut user: FILETIME = zeroed();
-            let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+            if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) == 0 {
+                return None;
+            }
+            let ticks = filetime_ticks(creation);
+            (ticks != 0).then_some(ticks)
+        }
+    }
+
+    fn query_process_identity(pid: u32) -> Option<(u64, bool)> {
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            let result = creation_ticks_from_handle(handle).and_then(|ticks| {
+                match WaitForSingleObject(handle, 0) {
+                    WAIT_TIMEOUT => Some((ticks, true)),
+                    WAIT_OBJECT_0 => Some((ticks, false)),
+                    _ => None,
+                }
+            });
             CloseHandle(handle);
-            ok.then(|| filetime_ticks(creation))
+            result
         }
     }
 
@@ -239,7 +298,12 @@ mod platform {
         let logical = std::thread::available_parallelism()
             .map(|value| value.get() as u32)
             .unwrap_or(1);
-        let mut entries = enumerate_processes();
+        // Freeze registrations before the process snapshot. Only this frozen
+        // set may be pruned; games launched during enumeration remain registered.
+        let frozen_games = external_game_snapshot();
+        let enumerated = enumerate_processes();
+        let enumeration_ok = enumerated.is_some();
+        let mut entries = enumerated.unwrap_or_default();
         let own_pid = std::process::id();
         if !entries.iter().any(|entry| entry.pid == own_pid) {
             entries.push(ProcessEntry {
@@ -249,24 +313,17 @@ mod platform {
                 threads: 0,
             });
         }
-        let external_roots = active_external_game_roots(&entries);
+        let external_roots = if enumeration_ok {
+            active_external_game_roots(&entries, &frozen_games)
+        } else {
+            HashSet::new()
+        };
         let external_pids = if external_roots.is_empty() {
             HashSet::new()
         } else {
-            expand_descendants(&entries, external_roots)
+            expand_descendants(&entries, external_roots, &HashSet::new())
         };
-        let mut included = HashSet::from([own_pid]);
-        loop {
-            let previous = included.len();
-            for entry in &entries {
-                if !external_pids.contains(&entry.pid) && included.contains(&entry.parent_pid) {
-                    included.insert(entry.pid);
-                }
-            }
-            if included.len() == previous {
-                break;
-            }
-        }
+        let included = expand_descendants(&entries, HashSet::from([own_pid]), &external_pids);
 
         let now = Instant::now();
         let samples = cpu_samples.get_or_init(|| Mutex::new(HashMap::new()));
@@ -340,7 +397,8 @@ mod platform {
             .iter()
             .filter_map(|group| group.private_bytes)
             .collect::<Vec<_>>();
-        let approximate = groups.iter().any(|group| group.private_bytes.is_none());
+        let approximate =
+            !enumeration_ok || groups.iter().any(|group| group.private_bytes.is_none());
         let status = ProcessResourceStatus {
             captured_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             approximate,
@@ -356,6 +414,7 @@ mod platform {
 
     pub fn monitor_details() -> serde_json::Value {
         let threads = enumerate_processes()
+            .unwrap_or_default()
             .into_iter()
             .find(|entry| entry.pid == std::process::id())
             .map(|entry| entry.threads);
@@ -401,17 +460,20 @@ mod platform {
         }
     }
 
-    fn enumerate_processes() -> Vec<ProcessEntry> {
+    fn enumerate_processes() -> Option<Vec<ProcessEntry>> {
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot == INVALID_HANDLE_VALUE {
-                return Vec::new();
+                return None;
             }
             let mut entry: PROCESSENTRY32W = zeroed();
             entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
             let mut result = Vec::new();
-            let mut ok = Process32FirstW(snapshot, &mut entry) != 0;
-            while ok {
+            if Process32FirstW(snapshot, &mut entry) == 0 {
+                CloseHandle(snapshot);
+                return None;
+            }
+            loop {
                 let length = entry
                     .szExeFile
                     .iter()
@@ -423,10 +485,13 @@ mod platform {
                     name: String::from_utf16_lossy(&entry.szExeFile[..length]),
                     threads: entry.cntThreads,
                 });
-                ok = Process32NextW(snapshot, &mut entry) != 0;
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
             }
+            let complete = GetLastError() == ERROR_NO_MORE_FILES;
             CloseHandle(snapshot);
-            result
+            complete.then_some(result)
         }
     }
 

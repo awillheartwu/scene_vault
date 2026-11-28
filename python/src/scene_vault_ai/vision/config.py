@@ -32,6 +32,7 @@ _PAYLOAD_FIELDS = frozenset(
         "roi",
         "faceRoi",
         "bigFace",
+        "pngCompressLevel",
     }
 )
 _ROI_FIELDS = frozenset({"expandRatio", "multipleFaces"})
@@ -208,11 +209,17 @@ class ProcessingRequest:
     face_roi: FaceRoi | None = None
     roi_policy: RoiPolicy = RoiPolicy()
     big_face_policy: BigFacePolicy = BigFacePolicy()
+    png_compress_level: int | None = None
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "ProcessingRequest":
         _reject_unknown_fields(payload, _PAYLOAD_FIELDS, "payload")
 
+        png_compress_level = (
+            _integer(payload, "pngCompressLevel", 6, minimum=0, maximum=9)
+            if payload.get("pngCompressLevel") is not None
+            else None
+        )
         input_path = _required_local_path(payload, "inputPath")
         annotate = _boolean(payload, "annotate", True)
         crop_avatar = _boolean(payload, "cropAvatar", True)
@@ -512,6 +519,7 @@ class ProcessingRequest:
             face_roi=face_roi,
             roi_policy=roi_policy,
             big_face_policy=big_face_policy,
+            png_compress_level=png_compress_level,
             input_path=input_path,
             annotated_output_path=annotated_output_path,
             avatar_output_path=avatar_output_path,

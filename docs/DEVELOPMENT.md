@@ -108,12 +108,14 @@ message 为 `key=value` 分段毫秒值）；前端对应记录上报 module `ca
 
 分段含义：
 
-- `guard` / `item` / `settings`：撤销分类互斥锁、条目查询、设置读取的数据库耗时。
+- `guard`：两次条目锁的等待耗时；`guard_hold`：两次持锁耗时（含阻塞发布排队与临时文件清理）。
+- `item` / `settings`：条目查询、设置读取的数据库耗时。
 - `validate` 及子项 `vstat`（stat）/`vread`（读文件）/`vhash`（SHA-256）/`vdb`（写回状态）：
   只读 source 变体在原图可用、已有哈希且大小和修改时间匹配时只读取元数据；否则按原有
   身份校验处理。处理和写入路径继续执行完整 SHA-256 校验。非 source 变体这四项为 0。
 - `thumb` 及其子项：`permit`（等待生成许可）、`lookup`（缓存检查，慢路径含文件指纹校验）、
-  `decode`（解码原图并编码 JPEG，仅未命中时非零）、`publish`（写缓存与目录维护）。
+  `decode`（解码原图并编码 JPEG，仅未命中时非零）、`publish`（本地缓存对校验与写入）。
+  目录淘汰每 64 次发布独立触发，在条目锁外执行，忽略未重命名的 `.tmp`。
 - `kind=full` 的原图直读只有 `item` / `validate` / `read`。
 
 `fast=true hit=true` 表示派生图或归档图按数据库路径与生成代次复用本地缓存，且 JPEG 的
@@ -130,12 +132,13 @@ SHA-256 与 v2 sidecar 匹配。此时 `validate` 及其子项、`settings`、`p
 聚合 JSONL（脚本同时读取 logs 主目录和它下面的 perf 子目录，旧数据也能统计）：
 
 ```powershell
-pwsh -File scripts\analyze-image-timing.ps1 -Minutes 10
+pwsh -File scripts\analyze-image-timing.ps1 -Minutes 10 -Build release
 pwsh -File scripts\analyze-image-timing.ps1 -Csv work\image-timing.csv
 ```
 
-脚本按 变体、缓存命中与否输出 count/均值/p50/p90/max。判断口径：`decode` 大或 `hit=false` 占比高
-说明在读图时生成缩略图。`permit` 大表示在等生成许可（并发上限为后台处理并行度，1–32）。
+脚本按 `Build`、`AppVersion`、变体、缓存命中与否分组输出 count/均值/p50/p90/max。判断口径：`decode` 大或 `hit=false` 占比高
+说明在读图时生成缩略图。可用 `-Build` / `-AppVersion` 过滤；缺失字段的历史记录归入
+`unknown`，表格与 CSV 保留这两列。`permit` 大表示在等生成许可（并发上限为后台处理并行度，1–32）。
 `lookup` 大表示缓存检查耗时，可结合 `fast` 判断是在读本地缓存还是同时核对实际文件指纹。
 `validate` 大时可结合 `vread`、`vhash` 判断源文件整文件校验开销。前端 `durationMs` 明显高于
 后端 `total` 时，差额包含 IPC 传输、序列化和前端调度等待。
@@ -151,10 +154,15 @@ pwsh -File scripts\analyze-image-timing.ps1 -Csv work\image-timing.csv
 - `capture.archive / archive_copy`：源文件哈希、目标核对、复制、临时副本校验、目标
   再核对、重命名和最终校验；`archive_fingerprint_saved` 记录指纹落库，`archive_total`
   包含整次归档及失败处理耗时。失败记录的未完成分段不编造为零。
+- Python `processScreenshot` 的可选 `pngCompressLevel` 接受 0–9；省略或 null 保持 Pillow 默认 6。
+  Rust 仅在项目有效归档格式为 JPEG/WebP、确定会重编码时传 1；keep/png 可能直接复制 Python PNG，
+  因此保留 6。PNG 写入仍执行 fsync，并分别记录 encodeWriteMs / fsyncMs / renameMs。
 - `app.resources / process_sample`：后台每 60 秒记录应用进程树的 CPU、Working Set、
   Peak Working Set、Private Bytes、进程数及主进程线程/句柄、累计 CPU、系统物理内存。
   CPU 按记录中的 `logicalProcessors` 归一；首次或无法测量的值为 null，采样基线与
-  资源页独立。通过应用启动的外部游戏及其子进程排除出应用汇总，另记录在 `details.externalGame`。
+  资源页独立。外部游戏统计口径为「通过应用启动且主进程仍存活时的可见子树」；仅在创建时间
+  确认匹配时排除出应用汇总，另记录在 `details.externalGame`。启动器退出后的独立游戏进程
+  不保证仍归入该组；枚举或身份查询失败不扩大排除范围。
 - `app.resources / storage_sample`：后台每 5 分钟核对应用自有缓存、日志、WebView2
   数据和数据库/WAL/SHM 的字节与文件数。只读、不跟随链接；不完整扫描标记
   `complete=false`，关闭开关或退出应用会中止后续遍历。

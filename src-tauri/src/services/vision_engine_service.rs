@@ -14,7 +14,9 @@ use tokio::{
 
 use crate::{
     error::AppError,
-    models::vision::{ProcessingSettings, VisionHealth, VisionProcessData, VisionSettings},
+    models::vision::{
+        ProcessingSettings, VisionHealth, VisionOutputOptions, VisionProcessData, VisionSettings,
+    },
     services::{log_service, perf_log_service, vision_settings_service, vision_worker_service},
 };
 
@@ -42,6 +44,7 @@ pub(super) struct EngineResponse {
 pub(super) struct EngineError {
     pub(super) code: String,
     pub(super) message: String,
+    details: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -169,7 +172,16 @@ pub async fn process_screenshot_with_roi(
     progress: Option<ProgressCallback>,
     face_roi: Option<&super::capture_roi_service::FaceRoi>,
     detection_mode: &str,
+    output_options: VisionOutputOptions,
 ) -> Result<VisionProcessData, AppError> {
+    if output_options
+        .png_compress_level
+        .is_some_and(|level| level > 9)
+    {
+        return Err(AppError::Validation(
+            "PNG compression level must be in 0..=9".to_owned(),
+        ));
+    }
     if !vision_settings_service::is_engine_available(settings) {
         return Err(AppError::Vision(
             "vision engine is not configured".to_owned(),
@@ -179,7 +191,7 @@ pub async fn process_screenshot_with_roi(
     validate_image_complete(input_path).await?;
     validate_python_path(annotated_output_path, "annotated output")?;
     validate_python_path(avatar_output_path, "avatar output")?;
-    let payload = processing_payload(
+    let mut payload = processing_payload(
         settings,
         processing_settings,
         detection_mode,
@@ -197,6 +209,9 @@ pub async fn process_screenshot_with_roi(
             "arcfaceModelPath": settings.arcface_model_path
         }),
     );
+    if let Some(level) = output_options.png_compress_level {
+        payload["pngCompressLevel"] = json!(level);
+    }
     let request = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "action": "processScreenshot",
@@ -468,7 +483,7 @@ pub(super) async fn invoke_process_in_mode(
     } else {
         None
     };
-    let (response, metrics) = match worker_invocation {
+    let (mut response, mut metrics) = match worker_invocation {
         Some(Ok(invocation)) => (
             invocation.response,
             ProcessInvocationMetrics {
@@ -502,7 +517,8 @@ pub(super) async fn invoke_process_in_mode(
             let stdin = serde_json::to_vec(&fallback_request).map_err(|error| {
                 AppError::Vision(format!("cannot encode vision request: {error}"))
             })?;
-            match invoke_with_progress(settings, "request", Some(&stdin), remaining, progress).await
+            match invoke_with_progress(settings, "request", Some(&stdin), remaining, &mut progress)
+                .await
             {
                 Ok((response, invocation)) => (
                     response,
@@ -531,7 +547,8 @@ pub(super) async fn invoke_process_in_mode(
             let stdin = serde_json::to_vec(&oneshot_request).map_err(|error| {
                 AppError::Vision(format!("cannot encode vision request: {error}"))
             })?;
-            match invoke_with_progress(settings, "request", Some(&stdin), remaining, progress).await
+            match invoke_with_progress(settings, "request", Some(&stdin), remaining, &mut progress)
+                .await
             {
                 Ok((response, invocation)) => (
                     response,
@@ -550,21 +567,42 @@ pub(super) async fn invoke_process_in_mode(
             }
         }
     };
-    if let Err(error) = ensure_protocol(&response, "processScreenshot") {
-        log_request_failure(&request_id, request_started, metrics.mode, &error);
-        return Err(error);
-    }
-    if response
-        .request_id
-        .as_deref()
-        .is_some_and(|value| value != request_id)
+    ensure_process_response(&response, &request_id).inspect_err(|error| {
+        log_request_failure(&request_id, request_started, metrics.mode, error);
+    })?;
+    // Older protocol-v1 engines reject unknown payload fields before reading
+    // the image. Retry only that exact rejection, within the original deadline.
+    if !response.ok
+        && !vision_worker_service::is_shutdown_requested()
+        && request["payload"].get("pngCompressLevel").is_some()
+        && response.error.as_ref().is_some_and(|error| {
+            error.code == "invalid_payload"
+                && error.details.as_ref().is_some_and(|details| {
+                    details["field"] == "payload"
+                        && details["fields"] == json!(["pngCompressLevel"])
+                })
+        })
     {
-        let error = AppError::Vision(format!(
-            "Python response request ID mismatch: expected {request_id}, received {}",
-            response.request_id.as_deref().unwrap_or_default()
-        ));
-        log_request_failure(&request_id, request_started, metrics.mode, &error);
-        return Err(error);
+        if let Some(payload) = request["payload"].as_object_mut() {
+            payload.remove("pngCompressLevel");
+        }
+        let stdin = serde_json::to_vec(&legacy_oneshot_request(&request))
+            .map_err(|error| AppError::Vision(format!("cannot encode vision request: {error}")))?;
+        let remaining = remaining_timeout(request_started, PROCESS_TIMEOUT)?;
+        let retry =
+            invoke_with_progress(settings, "request", Some(&stdin), remaining, &mut progress).await;
+        if matches!(metrics.mode, ProcessMode::Worker) {
+            metrics.mode = ProcessMode::OneshotFallback;
+        }
+        let (retried, invocation) = retry.inspect_err(|error| {
+            log_request_failure(&request_id, request_started, metrics.mode, error);
+        })?;
+        ensure_process_response(&retried, &request_id).inspect_err(|error| {
+            log_request_failure(&request_id, request_started, metrics.mode, error);
+        })?;
+        response = retried;
+        metrics.spawn_ms = Some(invocation.spawn_ms);
+        metrics.invoke_ms = invocation.total_ms;
     }
     if !response.ok {
         let error = response_error(response);
@@ -704,7 +742,7 @@ async fn invoke(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<EngineResponse, AppError> {
-    invoke_with_progress(settings, command_name, stdin, timeout, None)
+    invoke_with_progress(settings, command_name, stdin, timeout, &mut None)
         .await
         .map(|(response, _)| response)
 }
@@ -714,7 +752,7 @@ async fn invoke_with_progress(
     command_name: &str,
     stdin: Option<&[u8]>,
     timeout: Duration,
-    mut progress: Option<ProgressCallback>,
+    progress: &mut Option<ProgressCallback>,
 ) -> Result<(EngineResponse, InvocationMetrics), AppError> {
     let runtime = vision_settings_service::engine_runtime(settings).ok_or_else(|| {
         AppError::Vision(
@@ -784,7 +822,7 @@ async fn invoke_with_progress(
                     );
                 }
             }
-            captured.join(" | ")
+            (captured.join(" | "), callback)
         }))
     } else {
         None
@@ -843,7 +881,10 @@ async fn invoke_with_progress(
             return Err(AppError::Vision("Python request timed out".to_owned()));
         }
     };
-    let streamed_stderr = finish_stderr_task(stderr_task).await;
+    let (streamed_stderr, callback) = finish_stderr_task(stderr_task).await;
+    if callback.is_some() {
+        *progress = callback;
+    }
     let output_stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     let stderr = if streamed_stderr.is_empty() {
         output_stderr
@@ -889,14 +930,16 @@ async fn invoke_with_progress(
     ))
 }
 
-async fn abort_stderr_task(task: Option<JoinHandle<String>>) {
+type StderrTask = JoinHandle<(String, Option<ProgressCallback>)>;
+
+async fn abort_stderr_task(task: Option<StderrTask>) {
     if let Some(task) = task {
         task.abort();
         let _ = task.await;
     }
 }
 
-async fn finish_stderr_task(task: Option<JoinHandle<String>>) -> String {
+async fn finish_stderr_task(task: Option<StderrTask>) -> (String, Option<ProgressCallback>) {
     if let Some(mut task) = task {
         match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
             Ok(Ok(output)) => return output,
@@ -906,7 +949,7 @@ async fn finish_stderr_task(task: Option<JoinHandle<String>>) -> String {
             }
         }
     }
-    String::new()
+    (String::new(), None)
 }
 
 fn legacy_oneshot_request(request: &Value) -> Value {
@@ -951,6 +994,20 @@ fn ensure_protocol(response: &EngineResponse, action: &str) -> Result<(), AppErr
         return Err(AppError::Vision(format!(
             "Python response action mismatch: expected {action}, received {}",
             response.action
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_process_response(response: &EngineResponse, request_id: &str) -> Result<(), AppError> {
+    ensure_protocol(response, "processScreenshot")?;
+    if let Some(received) = response
+        .request_id
+        .as_deref()
+        .filter(|id| *id != request_id)
+    {
+        return Err(AppError::Vision(format!(
+            "Python response request ID mismatch: expected {request_id}, received {received}"
         )));
     }
     Ok(())
@@ -1407,6 +1464,7 @@ mod tests {
             error: Some(EngineError {
                 code: "image_decode_failed".to_owned(),
                 message: "cannot decode".to_owned(),
+                details: None,
             }),
         });
         assert!(error.to_string().contains("image_decode_failed"));
