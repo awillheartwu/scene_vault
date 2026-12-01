@@ -146,7 +146,7 @@ pub async fn launch(
         "SELECT id, project_version_id FROM project_version_installations WHERE project_id = ? AND engine_integration_id = ? ORDER BY (status = 'present') DESC, created_at DESC LIMIT 1",
     ).bind(project_id).bind(&selected.integration_id).fetch_optional(pool).await?;
     if installation.is_none() {
-        let mut transaction = pool.begin().await?;
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = super::project_version_service::ensure_bridge_installation(
             &mut transaction,
             project_id,

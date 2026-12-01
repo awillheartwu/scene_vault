@@ -84,7 +84,7 @@ pub async fn create_version(
     if !["manual", "directory", "script_version"].contains(&source) {
         return Err(AppError::Validation("无效的版本名称来源".into()));
     }
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_project(&mut transaction, &input.project_id).await?;
     if input.set_active {
         clear_active(&mut transaction, &input.project_id).await?;
@@ -103,7 +103,7 @@ pub async fn update_version(
     pool: &SqlitePool,
     input: UpdateProjectVersionInput,
 ) -> Result<ProjectVersion, AppError> {
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let old = require_version(&mut transaction, &input.project_id, &input.version_id).await?;
     let label = validate_label(input.version_label.as_deref().unwrap_or(&old.version_label))?;
     let directory = input
@@ -137,7 +137,7 @@ pub async fn set_active_version(
     pool: &SqlitePool,
     input: SetActiveProjectVersionInput,
 ) -> Result<(), AppError> {
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_project(&mut transaction, &input.project_id).await?;
     if let Some(id) = &input.version_id {
         require_version(&mut transaction, &input.project_id, id).await?;
@@ -155,7 +155,7 @@ pub async fn delete_version(
     pool: &SqlitePool,
     input: DeleteProjectVersionInput,
 ) -> Result<(), AppError> {
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_version(&mut transaction, &input.project_id, &input.version_id).await?;
     sqlx::query("DELETE FROM project_versions WHERE project_id = ? AND id = ?")
         .bind(input.project_id)
@@ -168,7 +168,7 @@ pub async fn delete_version(
 
 /// Lexical normalization works for native Windows and UNC paths even on other hosts.
 /// Comparison always uses a segment boundary, never a raw string prefix alone.
-fn normalized_path(path: &str) -> String {
+pub(crate) fn normalized_path(path: &str) -> String {
     let slashes = path.trim().replace('\\', "/");
     let path = slashes.strip_prefix("//?/").unwrap_or(&slashes);
     let path = if path
@@ -256,6 +256,34 @@ async fn ensure_installation(
         .bind(integration_id).fetch_one(connection).await?)
 }
 
+// Use the same lexical Windows/UNC comparison as installation synchronization.
+async fn needs_integration_sync(pool: &SqlitePool, project_id: &str) -> Result<bool, AppError> {
+    let integrations: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, engine_root FROM project_engine_integrations WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    if integrations.is_empty() {
+        return Ok(false);
+    }
+    let installations: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT install_directory, status, engine_integration_id FROM project_version_installations WHERE project_id = ?",
+    ).bind(project_id).fetch_all(pool).await?;
+    Ok(integrations.iter().any(|(id, directory)| {
+        let key = normalized_path(directory);
+        if installations
+            .iter()
+            .any(|(path, status, _)| status == "removed" && normalized_path(path) == key)
+        {
+            return false;
+        }
+        !installations
+            .iter()
+            .any(|(path, _, link)| normalized_path(path) == key && link.as_ref() == Some(id))
+    }))
+}
+
 async fn sync_integrations(
     connection: &mut SqliteConnection,
     project_id: &str,
@@ -285,7 +313,7 @@ pub async fn bind_installation(
     pool: &SqlitePool,
     input: BindVersionInstallationInput,
 ) -> Result<ProjectVersionInstallation, AppError> {
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_project(&mut transaction, &input.project_id).await?;
     if let Some(id) = &input.project_version_id {
         require_version(&mut transaction, &input.project_id, id).await?;
@@ -398,7 +426,7 @@ pub async fn assign_captures_version(
     pool: &SqlitePool,
     input: AssignCapturesVersionInput,
 ) -> Result<u64, AppError> {
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_project(&mut transaction, &input.project_id).await?;
     if let Some(id) = &input.project_version_id {
         require_version(&mut transaction, &input.project_id, id).await?;
@@ -444,28 +472,33 @@ pub async fn get_overview(
     pool: &SqlitePool,
     project_id: &str,
 ) -> Result<ProjectVersionOverview, AppError> {
-    // Upgrade existing bridge integrations before attempting metrics ingestion.
-    // Commit the short synchronization transaction so ingest can see its rows.
-    let mut sync = pool.begin().await?;
-    require_project(&mut sync, project_id).await?;
-    sync_integrations(&mut sync, project_id).await?;
-    sync.commit().await?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?)")
+        .bind(project_id)
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Err(AppError::NotFound("project".into()));
+    }
+    if needs_integration_sync(pool, project_id).await? {
+        let mut sync = pool.begin_with("BEGIN IMMEDIATE").await?;
+        require_project(&mut sync, project_id).await?;
+        sync_integrations(&mut sync, project_id).await?;
+        sync.commit().await?;
+    }
     if let Err(error) = install_metrics_service::ingest_project_metrics(pool, project_id).await {
         log_service::warn("version.metrics", error.to_string());
     }
-    let mut transaction = pool.begin().await?;
-    require_project(&mut transaction, project_id).await?;
     let versions: Vec<ProjectVersion> = sqlx::query_as(
         "SELECT * FROM project_versions WHERE project_id = ? ORDER BY sort_order, created_at, id",
     )
     .bind(project_id)
-    .fetch_all(&mut *transaction)
+    .fetch_all(pool)
     .await?;
     let installations: Vec<ProjectVersionInstallation> = sqlx::query_as(
         "SELECT * FROM project_version_installations WHERE project_id = ? ORDER BY created_at, id",
     )
     .bind(project_id)
-    .fetch_all(&mut *transaction)
+    .fetch_all(pool)
     .await?;
     // Archive usage is an indexed SQLite aggregate, never a filesystem traversal.
     let totals: Vec<CaptureTotals> = sqlx::query_as(
@@ -490,15 +523,14 @@ pub async fn get_overview(
         "#,
     )
     .bind(project_id)
-    .fetch_all(&mut *transaction)
+    .fetch_all(pool)
     .await?;
     let play_totals: Vec<PlayTotals> = sqlx::query_as("SELECT project_version_id, COUNT(*) AS count, SUM(raw_duration_seconds) AS raw, SUM(idle_deduction_seconds) AS idle, SUM(effective_duration_seconds) AS effective FROM play_sessions WHERE project_id = ? GROUP BY project_version_id")
-        .bind(project_id).fetch_all(&mut *transaction).await?;
+        .bind(project_id).fetch_all(pool).await?;
     let running: Vec<(String, Option<String>)> = sqlx::query_as("SELECT id, project_version_id FROM play_sessions WHERE project_id = ? AND status = 'running' ORDER BY started_at DESC, created_at DESC, id")
-        .bind(project_id).fetch_all(&mut *transaction).await?;
+        .bind(project_id).fetch_all(pool).await?;
     let integration_details: Vec<(String, String, Option<String>, String)> = sqlx::query_as("SELECT id, engine, engine_version, bridge_version FROM project_engine_integrations WHERE project_id = ?")
-        .bind(project_id).fetch_all(&mut *transaction).await?;
-    transaction.commit().await?;
+        .bind(project_id).fetch_all(pool).await?;
     let active_version_id = versions
         .iter()
         .find(|row| row.is_active)

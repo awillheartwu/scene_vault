@@ -183,7 +183,7 @@ async fn ingest_claimed(
         return Err(IngestError::Permanent("安装指标协议或项目身份无效"));
     }
     let script = nonempty(metrics.script_version);
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let installations: Vec<ProjectVersionInstallation> = sqlx::query_as("UPDATE project_version_installations SET detected_script_version = COALESCE(?, detected_script_version), detected_dialogue_count = COALESCE(?, detected_dialogue_count), detected_dialogue_source = CASE WHEN ? IS NOT NULL THEN 'bridge' ELSE detected_dialogue_source END, metrics_detected_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND engine_integration_id = ? RETURNING *")
         .bind(&script).bind(metrics.dialogue_count).bind(metrics.dialogue_count).bind(project_id).bind(integration_id).fetch_all(&mut *transaction).await?;
     if installations.is_empty() {
@@ -230,7 +230,7 @@ pub async fn scan_installation_static_metrics(
     let scanned = tokio::task::spawn_blocking(move || scan_plaintext(&root))
         .await
         .map_err(|error| AppError::Validation(format!("脚本扫描中断：{error}")))??;
-    let mut transaction = pool.begin().await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let updated: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET detected_script_version = CASE WHEN detected_dialogue_source = 'bridge' AND detected_script_version IS NOT NULL THEN detected_script_version ELSE COALESCE(?, detected_script_version) END, detected_dialogue_count = CASE WHEN detected_dialogue_source = 'bridge' AND detected_dialogue_count IS NOT NULL THEN detected_dialogue_count ELSE COALESCE(?, detected_dialogue_count) END, detected_dialogue_source = CASE WHEN detected_dialogue_source = 'bridge' AND detected_dialogue_count IS NOT NULL THEN detected_dialogue_source WHEN ? IS NOT NULL THEN 'static_estimate' ELSE detected_dialogue_source END, metrics_detected_at = CASE WHEN detected_dialogue_source = 'bridge' AND detected_dialogue_count IS NOT NULL THEN metrics_detected_at ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *")
         .bind(&scanned.script).bind(scanned.count).bind(scanned.count).bind(&input.project_id).bind(&input.installation_id)
         .fetch_one(&mut *transaction).await?;

@@ -23,7 +23,9 @@ use crate::{
     services::log_service,
 };
 
-const NOTE_FILE_NAME: &str = "笔记.md";
+const NOTES_SUBDIR: &str = "笔记";
+const OVERVIEW_NOTE_FILE_NAME: &str = "总览.md";
+const LEGACY_OVERVIEW_NOTE_FILE_NAME: &str = "笔记.md";
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(2000);
 const REVISION_CONFLICT: &str = "笔记已在外部更新，请先刷新或处理冲突";
 const EXTERNAL_CONFLICT: &str =
@@ -111,7 +113,10 @@ async fn ensure_note(
     .fetch_one(&mut *tx)
     .await?;
     if note.remote_path.is_none() {
-        if let Some(destination) = destination.filter(|value| !value.trim().is_empty()) {
+        if let Some(destination) = destination
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
             let path = if let Some(label) = version_label {
                 version_path(
                     &mut tx,
@@ -122,7 +127,7 @@ async fn ensure_note(
                 )
                 .await?
             } else {
-                PathBuf::from(&destination).join(NOTE_FILE_NAME)
+                overview_path(destination)
             };
             changed = true;
             note = sqlx::query_as(
@@ -131,10 +136,92 @@ async fn ensure_note(
         }
     }
     tx.commit().await?;
+    // NAS I/O is serialized by the note lock, never by a SQLite write transaction.
+    if project_version_id.is_none() {
+        if let Some(destination) = destination
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            if is_legacy_overview(&note, destination) {
+                match migrate_overview(destination).await {
+                    Ok(true) => {
+                        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+                        note = sqlx::query_as(
+                            "UPDATE project_notes SET remote_path = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND remote_path = ? RETURNING *",
+                        ).bind(path_to_string(&overview_path(destination))).bind(&note.id)
+                            .bind(&note.remote_path).fetch_one(&mut *tx).await?;
+                        tx.commit().await?;
+                        changed = true;
+                    }
+                    Ok(false) | Err(_) => {
+                        note_log(
+                            &note,
+                            LogLevel::Warn,
+                            "overview_migration_deferred",
+                            "retrying",
+                        );
+                        if note.status != "conflict" {
+                            note = mark_sync_failure(pool, &note).await?;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if changed {
         emit_updated(app, &note);
     }
     Ok(note)
+}
+
+fn overview_path(destination: &str) -> PathBuf {
+    PathBuf::from(destination)
+        .join(NOTES_SUBDIR)
+        .join(OVERVIEW_NOTE_FILE_NAME)
+}
+
+fn legacy_overview_path(destination: &str) -> PathBuf {
+    PathBuf::from(destination).join(LEGACY_OVERVIEW_NOTE_FILE_NAME)
+}
+
+fn is_legacy_overview(note: &ProjectNote, destination: &str) -> bool {
+    note.project_version_id.is_none()
+        && note.remote_path.as_deref().is_some_and(|path| {
+            super::project_version_service::normalized_path(path)
+                == super::project_version_service::normalized_path(&path_to_string(
+                    &legacy_overview_path(destination),
+                ))
+        })
+}
+
+async fn migrate_overview(destination: &str) -> Result<bool, AppError> {
+    let new_path = overview_path(destination);
+    let legacy_path = legacy_overview_path(destination);
+    if tokio::fs::try_exists(&new_path).await? {
+        return Ok(tokio::fs::metadata(&new_path).await?.is_file());
+    }
+    if tokio::fs::try_exists(&legacy_path).await? {
+        let bytes = tokio::fs::read(&legacy_path).await?;
+        atomic_write_bytes(&new_path, &bytes).await?;
+        if tokio::fs::read(&new_path).await? != bytes {
+            return Err(AppError::Io(std::io::Error::other(
+                "note migration verification failed",
+            )));
+        }
+        // An external editor may still have changed the original during the copy.
+        if tokio::fs::read(&legacy_path).await? != bytes
+            || tokio::fs::remove_file(&legacy_path).await.is_err()
+        {
+            log_service::warn(
+                "notes.sync",
+                "legacy overview removal failed; original preserved",
+            );
+        }
+        return Ok(true);
+    }
+    // An offline share must not be mistaken for an empty, reachable destination.
+    Ok(tokio::fs::read_dir(destination).await.is_ok())
 }
 
 fn safe_stem(label: &str, version_id: &str) -> String {
@@ -206,9 +293,10 @@ async fn version_path(
     .bind(project_id)
     .fetch_all(connection)
     .await?;
-    let paths: Vec<String> = paths.iter().map(|path| path.to_lowercase()).collect();
+    let mut paths: Vec<String> = paths.iter().map(|path| path.to_lowercase()).collect();
+    paths.push(path_to_string(&overview_path(destination)).to_lowercase());
     let stem = safe_stem(label, version_id);
-    let parent = PathBuf::from(destination).join("笔记");
+    let parent = PathBuf::from(destination).join(NOTES_SUBDIR);
     let mut path = parent.join(format!("{stem}.md"));
     let short_id: String = version_id
         .chars()
@@ -351,6 +439,14 @@ async fn sync_note(
     if note.remote_path.is_none() || note.status == "conflict" {
         return Ok(note.clone());
     }
+    if note
+        .destination_directory
+        .as_deref()
+        .is_some_and(|destination| is_legacy_overview(note, destination))
+    {
+        // Migration will retry under the note lock before the next synchronization.
+        return mark_sync_failure(pool, note).await;
+    }
     match reconcile(pool, note, passive).await {
         Ok(updated) => Ok(updated),
         Err(AppError::Io(_)) => {
@@ -414,6 +510,10 @@ async fn reconcile(
 }
 
 async fn atomic_write(remote: &Path, content: &str) -> Result<(), AppError> {
+    atomic_write_bytes(remote, content.as_bytes()).await
+}
+
+async fn atomic_write_bytes(remote: &Path, content: &[u8]) -> Result<(), AppError> {
     let parent = remote
         .parent()
         .ok_or_else(|| AppError::Validation("note path has no parent directory".into()))?;
@@ -421,7 +521,7 @@ async fn atomic_write(remote: &Path, content: &str) -> Result<(), AppError> {
     let temporary = parent.join(format!(".scene-vault-note-{}.partial", Uuid::new_v4()));
     let result = async {
         tokio::fs::write(&temporary, content).await?;
-        if tokio::fs::read_to_string(&temporary).await? != content {
+        if tokio::fs::read(&temporary).await? != content {
             return Err(AppError::Io(std::io::Error::other(
                 "note content verification failed",
             )));
@@ -687,7 +787,13 @@ mod tests {
         assert_eq!(created.content, "");
         assert_eq!(
             created.remote_path.as_deref(),
-            Some(destination.join(NOTE_FILE_NAME).to_string_lossy().as_ref())
+            Some(
+                destination
+                    .join(NOTES_SUBDIR)
+                    .join(OVERVIEW_NOTE_FILE_NAME)
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
 
         let updated = update_content(
@@ -704,9 +810,11 @@ mod tests {
         .expect("update note");
         assert_eq!(updated.status, "synced");
 
-        let written = tokio::fs::read_to_string(&destination.join(NOTE_FILE_NAME))
-            .await
-            .expect("read remote");
+        let written = tokio::fs::read_to_string(
+            &destination.join(NOTES_SUBDIR).join(OVERVIEW_NOTE_FILE_NAME),
+        )
+        .await
+        .expect("read remote");
         assert_eq!(written, "# 今日感想\n\n- 第一条");
 
         // Idempotent: synced notes are returned as-is.
@@ -759,7 +867,7 @@ mod tests {
 
         // Simulate an external edit (e.g. Obsidian).
         tokio::fs::write(
-            destination.join(NOTE_FILE_NAME),
+            destination.join(NOTES_SUBDIR).join(OVERVIEW_NOTE_FILE_NAME),
             "external edit from Obsidian",
         )
         .await
@@ -778,27 +886,29 @@ mod tests {
         .await
         .expect("second sync");
 
-        let written = tokio::fs::read_to_string(destination.join(NOTE_FILE_NAME))
-            .await
-            .expect("read remote");
+        let written =
+            tokio::fs::read_to_string(destination.join(NOTES_SUBDIR).join(OVERVIEW_NOTE_FILE_NAME))
+                .await
+                .expect("read remote");
         assert_eq!(written, "external edit from Obsidian");
         assert_eq!(conflicted.status, "conflict");
         assert_eq!(conflicted.content, "app version 2");
 
-        let mut entries = tokio::fs::read_dir(&destination)
+        let mut entries = tokio::fs::read_dir(destination.join(NOTES_SUBDIR))
             .await
             .expect("read destination");
         let mut backups = Vec::new();
         while let Some(entry) = entries.next_entry().await.expect("entry") {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("笔记-") && name.ends_with(".md") {
+            if name.starts_with("总览-conflict-") && name.ends_with(".md") {
                 backups.push(name);
             }
         }
         assert_eq!(backups.len(), 1, "external edit must be backed up");
-        let backup_content = tokio::fs::read_to_string(destination.join(&backups[0]))
-            .await
-            .expect("read backup");
+        let backup_content =
+            tokio::fs::read_to_string(destination.join(NOTES_SUBDIR).join(&backups[0]))
+                .await
+                .expect("read backup");
         assert_eq!(backup_content, "external edit from Obsidian");
     }
 
@@ -852,9 +962,10 @@ mod tests {
 
         let handled = sync_once(&pool, None).await.expect("sync once");
         assert!(handled);
-        let written = tokio::fs::read_to_string(destination.join(NOTE_FILE_NAME))
-            .await
-            .expect("read remote");
+        let written =
+            tokio::fs::read_to_string(destination.join(NOTES_SUBDIR).join(OVERVIEW_NOTE_FILE_NAME))
+                .await
+                .expect("read remote");
         assert_eq!(written, "queued content");
     }
 }

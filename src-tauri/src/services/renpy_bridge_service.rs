@@ -45,6 +45,71 @@ pub async fn install(
     app: &AppHandle,
     input: InstallEngineBridgeInput,
 ) -> Result<ProjectEngineIntegrationView, AppError> {
+    let mut stage = "validate project";
+    let result = install_inner(pool, app, input, &mut stage).await;
+    if let Err(error) = &result {
+        log_service::warn(
+            "engine.bridge",
+            format!(
+                "bridge install failed at {stage}: {}",
+                install_error_reason(error)
+            ),
+        );
+    }
+    result
+}
+
+// Use fixed reasons and OS/database codes; errors can contain user paths or project names.
+fn install_error_reason(error: &AppError) -> String {
+    match error {
+        AppError::Io(error) => format!(
+            "filesystem {:?} (os code {:?})",
+            error.kind(),
+            error.raw_os_error()
+        ),
+        AppError::Database(sqlx::Error::Database(error)) => {
+            format!("database {:?} (code {:?})", error.kind(), error.code())
+        }
+        AppError::Database(_) => "database connection or query failure".into(),
+        AppError::Validation(message) | AppError::Conflict(message) => {
+            let reason = [
+                "project id cannot be empty",
+                "bridge manifest is invalid",
+                "cannot encode bridge config",
+                "cannot encode bridge manifest",
+                "所选目录看起来不是 Ren'Py 游戏",
+                "找不到随包分发的 Ren'Py bridge 文件",
+                "bridge target has no parent",
+                "版本不属于当前项目或已删除",
+                "来源目录名称必须为单层目录名",
+                "无法访问所选路径",
+                "无法访问 game 目录",
+                "目标路径已存在且不是普通文件",
+                "目标文件已存在且不属于 Scene Vault",
+                "目标文件已被修改",
+            ]
+            .into_iter()
+            .find(|prefix| message.starts_with(prefix));
+            if let Some(reason) = reason {
+                reason.into()
+            } else if message.starts_with("该游戏目录已由项目") {
+                "game directory belongs to another project".into()
+            } else {
+                "bridge validation, ownership or restore failure".into()
+            }
+        }
+        AppError::NotFound(_) => "required project or integration not found".into(),
+        AppError::Tauri(_) => "application resource or cache directory unavailable".into(),
+        _ => "bridge installation failed".into(),
+    }
+}
+
+async fn install_inner(
+    pool: &SqlitePool,
+    app: &AppHandle,
+    input: InstallEngineBridgeInput,
+    stage: &mut &str,
+) -> Result<ProjectEngineIntegrationView, AppError> {
     let project_id = input.project_id.trim();
     if project_id.is_empty() {
         return Err(AppError::Validation(
@@ -62,10 +127,12 @@ pub async fn install(
     let _guard = BRIDGE_MUTATION_LOCK.lock().await;
     let _policy_guard = renpy_screenshot_settings_service::lock().await;
 
+    *stage = "detect game directory";
     let detection = engine_detection_service::detect(Path::new(input.path.trim())).await?;
     let game_directory = PathBuf::from(&detection.game_directory);
     // One game directory can only be owned by one project; otherwise a later
     // uninstall would delete the bridge another project still uses.
+    *stage = "check installation ownership";
     let owner: Option<String> = sqlx::query_scalar(
         "SELECT project_id FROM project_engine_integrations WHERE game_directory = ? AND project_id != ?",
     )
@@ -108,12 +175,14 @@ pub async fn install(
         .transpose()
         .map_err(|error| AppError::Validation(format!("bridge manifest is invalid: {error}")))?
         .unwrap_or_default();
+    *stage = "load bundled bridge";
     let source = bundled_bridge_source(app).await?;
     // One install owns one subdirectory: screenshots with the same file name
     // from other games or projects can never pair with the wrong metadata.
     // Each install keeps its own metadata subdirectory. Legacy rows without
     // one (or rows that were patched to the shared root) get a fresh private
     // directory instead of re-sharing the root with other installs.
+    *stage = "prepare bridge configuration";
     let shared_root = bridge_metadata_directory(app)?;
     let metadata_directory = match existing_same_game
         .as_ref()
@@ -151,9 +220,10 @@ pub async fn install(
     let compiled_text = capture_service::path_to_string(&compiled_path);
     // Reinstall audit for the engine-compiled artifact: our recorded artifact
     // is removed so the engine recompiles the new source (its registration is
-    // cleared for first-time registration later); anything else is kept and
-    // reported, because only the exact recorded bytes count as ours.
+    // cleared for first-time registration later). Orphan artifacts require
+    // the compiled marker; a modified tracked file still requires its exact hash.
     let mut compiled_warning: Option<String> = None;
+    *stage = "verify compiled bridge ownership";
     let mut remove_recorded_compiled = false;
     let recorded_compiled = previous_manifest
         .iter()
@@ -178,22 +248,35 @@ pub async fn install(
             ReinstallCompiledState::Unverified => {
                 let warning = format!(
                     "已保留无法确认归属的旧编译产物：{}（可手动删除后重新安装）",
-                    compiled_path.display()
+                    BRIDGE_COMPILED_FILE_NAME
                 );
                 log_service::warn("engine.bridge", warning.clone());
                 compiled_warning = Some(warning);
             }
             ReinstallCompiledState::NoEntry => {}
         }
+    } else if file_exists(&compiled_path).await? {
+        let bytes = tokio::fs::read(&compiled_path).await?;
+        if compiled_bytes_contain_marker(&bytes) {
+            remove_recorded_compiled = true;
+        } else {
+            let warning = format!("已保留无法确认归属的旧编译产物：{BRIDGE_COMPILED_FILE_NAME}（可手动删除后重新安装）");
+            log_service::warn("engine.bridge", warning.clone());
+            compiled_warning = Some(warning);
+        }
     }
     // Never overwrite a file Scene Vault cannot prove it owns.
+    *stage = "verify bridge source and configuration ownership";
     for target in [&bridge_path, &config_path] {
         ensure_target_is_ours(target, &previous_manifest).await?;
     }
     // Two-phase write with rollback: keep the previous bytes, then write both
     // files; any failure restores what was there before.
+    *stage = "snapshot bridge files";
     let backups = snapshot_targets([&bridge_path, &config_path]).await?;
-    let mut transaction = pool.begin().await?;
+    *stage = "acquire installation write transaction";
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    *stage = "write bridge files";
     if let Err(error) = async {
         write_atomic(&bridge_path, source.as_bytes()).await?;
         write_atomic(&config_path, &config).await
@@ -215,6 +298,7 @@ pub async fn install(
         .map_err(|error| AppError::Validation(format!("cannot encode bridge manifest: {error}")))?;
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
 
+    *stage = "persist bridge integration";
     let persisted = if existing_same_game.is_some() {
         sqlx::query(
             r#"
@@ -279,6 +363,7 @@ pub async fn install(
         let failures = restore_backups(&backups).await;
         return Err(install_failure_with_restore(error.into(), failures));
     }
+    *stage = "link version installation";
     if let Err(error) = super::project_version_service::ensure_bridge_installation(
         &mut transaction,
         project_id,
@@ -290,6 +375,7 @@ pub async fn install(
         let failures = restore_backups(&backups).await;
         return Err(install_failure_with_restore(error, failures));
     }
+    *stage = "write screenshot policy snapshot";
     let policy_backup =
         match renpy_screenshot_settings_service::stage_snapshot(&mut transaction, &policy_path)
             .await
@@ -300,6 +386,7 @@ pub async fn install(
                 return Err(install_failure_with_restore(error, failures));
             }
         };
+    *stage = "commit bridge installation";
     if let Err(error) = transaction.commit().await {
         let mut failures = restore_backups(&backups).await;
         if let Err(restore_error) =
@@ -313,21 +400,22 @@ pub async fn install(
         if let Err(error) = tokio::fs::remove_file(&compiled_path).await {
             log_service::warn(
                 "engine.bridge",
-                format!("could not remove the recorded compiled artifact: {error}"),
+                format!(
+                    "could not remove verified compiled artifact: {:?} (os code {:?})",
+                    error.kind(),
+                    error.raw_os_error()
+                ),
             );
             compiled_warning = Some(format!(
                 "已登记的旧编译产物删除失败：{}（可手动删除后重新安装）",
-                compiled_path.display()
+                BRIDGE_COMPILED_FILE_NAME
             ));
         }
     }
 
     log_service::info(
         "engine.bridge",
-        format!(
-            "installed Ren'Py bridge {BRIDGE_VERSION} for project {project_id} at {}",
-            detection.game_directory
-        ),
+        format!("installed Ren'Py bridge {BRIDGE_VERSION} for project {project_id}"),
     );
     // Screenshots land in the game root (config.renpy_base); make sure the
     // watcher covers it. A duplicate or a destination conflict is advisory:
@@ -346,6 +434,7 @@ pub async fn install(
             format!("game root not added as a capture source: {error}"),
         );
     }
+    *stage = "load installed integration";
     Ok(ProjectEngineIntegrationView {
         resolved_auto_hide_ui: auto_hide_ui,
         integration: load_integration_by_id(pool, &integration_id)
@@ -763,14 +852,16 @@ fn merge_install_manifest(
     manifest
 }
 
-/// Installing may only replace files that match this project's previous
-/// manifest; anything else must be resolved by the user first.
+/// Tracked files require the exact recorded hash. Orphans require recognizable
+/// bridge content before they may be reclaimed into a new manifest.
 async fn ensure_target_is_ours(
     path: &Path,
     previous_manifest: &[BridgeFileEntry],
 ) -> Result<(), AppError> {
-    let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
-        return Ok(());
+    let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
     if !metadata.is_file() {
         return Err(AppError::Conflict(format!(
@@ -783,6 +874,46 @@ async fn ensure_target_is_ours(
         .find(|entry| Path::new(&entry.path) == path)
         .map(|entry| entry.sha256.as_str());
     let Some(expected) = expected else {
+        use tokio::io::AsyncReadExt;
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut bytes = Vec::new();
+        tokio::fs::File::open(path)
+            .await?
+            .take(64 * 1024)
+            .read_to_end(&mut bytes)
+            .await?;
+        let recognized = match file_name.as_ref() {
+            BRIDGE_FILE_NAME => std::str::from_utf8(&bytes).is_ok_and(|text| {
+                text.contains("# Scene Vault Ren'Py bridge")
+                    && text.contains("# SCENEVAULT-BRIDGE-LOGIC-BEGIN")
+                    && text.contains("SCENEVAULT_BRIDGE_VERSION =")
+            }),
+            BRIDGE_CONFIG_FILE_NAME => {
+                metadata.len() <= 64 * 1024
+                    && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
+                        value.as_object().is_some_and(|object| {
+                            ["schemaVersion", "bridgeVersion", "metadataDirectory"]
+                                .iter()
+                                .all(|key| object.contains_key(*key))
+                        })
+                    })
+            }
+            _ => false,
+        };
+        if recognized {
+            log_service::info(
+                "engine.bridge",
+                format!("reclaiming existing Scene Vault bridge file: {}", file_name),
+            );
+            return Ok(());
+        }
+        log_service::warn(
+            "engine.bridge",
+            format!(
+                "refused to overwrite unrecognized file during install: {}",
+                file_name
+            ),
+        );
         return Err(AppError::Conflict(format!(
             "目标文件已存在且不属于 Scene Vault，已停止安装：{}",
             path.display()
@@ -868,7 +999,11 @@ fn install_failure_with_restore(error: AppError, failures: Vec<String>) -> AppEr
     }
     log_service::error(
         "engine.bridge",
-        format!("bridge rollback left files behind: {}", failures.join("；")),
+        format!(
+            "bridge rollback could not restore {} file(s); original failure: {}",
+            failures.len(),
+            install_error_reason(&error)
+        ),
     );
     AppError::Conflict(format!(
         "安装失败，且回滚未能完全恢复以下文件（请检查后重试）：{}；原始错误：{error}",
