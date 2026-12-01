@@ -410,7 +410,11 @@ onMounted(async () => {
               {{ playSessionModeLabel(session.trackingMode) }}
             </span>
             <span v-if="session.idleDeductionSeconds > 0" class="session-pill warn">
-              已扣挂机 {{ formatPlayDuration(session.idleDeductionSeconds) }}
+              {{
+                !session.idleManuallyEdited && session.autoIdleSeconds > 0
+                  ? `自动扣挂机 ${formatPlayDuration(session.idleDeductionSeconds)}`
+                  : `已扣挂机 ${formatPlayDuration(session.idleDeductionSeconds)}`
+              }}
             </span>
           </div>
           <div class="session-meta">
@@ -418,6 +422,9 @@ onMounted(async () => {
             <span v-if="session.executableName">· {{ session.executableName }}</span>
             <span v-if="session.idleDeductionSeconds > 0">
               · 原始 {{ formatPlayDuration(session.rawDurationSeconds) }}
+            </span>
+            <span v-if="session.idleManuallyEdited && session.autoIdleSeconds > 0">
+              · 自动检测挂机 {{ formatPlayDuration(session.autoIdleSeconds) }}
             </span>
             <span v-if="session.note" class="session-note">· {{ session.note }}</span>
           </div>

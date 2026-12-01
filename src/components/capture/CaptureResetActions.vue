@@ -3,9 +3,10 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { CheckSquare, ChevronDown, RotateCcw, X } from '@lucide/vue';
 import { captureApi, type CaptureResetInput } from '@/lib/capture-api';
 import CaptureResetDialog from './CaptureResetDialog.vue';
-const props = withDefaults(defineProps<{ filter: CaptureResetInput; selectedIds: string[]; selectableIds?: string[]; hasItems?: boolean; triggerless?: boolean; selectAllCandidates?: () => Promise<string[]> }>(), { hasItems: true, selectableIds: () => [] });
+const props = withDefaults(defineProps<{ filter: CaptureResetInput; selectedIds: string[]; resetIds?: string[]; selectableIds?: string[]; hasItems?: boolean; triggerless?: boolean; menuItemLabel?: string; selectAllLabel?: string; selectAllCandidates?: () => Promise<string[]> }>(), { hasItems: true, selectableIds: () => [], menuItemLabel: '撤销图片', selectAllLabel: '全选筛选结果' });
 const selecting = defineModel<boolean>('selecting', { default: false });
 const emit = defineEmits<{ updated: []; clear: []; selectAll: [ids: string[]] }>();
+const resetTargetIds = computed(() => props.resetIds ?? props.selectedIds);
 const input = ref<CaptureResetInput>();
 const open = ref(false);
 const menu = ref<HTMLDetailsElement | null>(null);
@@ -54,8 +55,8 @@ function preview(ids?: string[]) {
 function startSelection() { selecting.value = true; allCandidateIds.value = null; emit('clear'); closeMenu(); }
 function cancelSelection() { selecting.value = false; emit('clear'); }
 function finishSelection() {
-  if (!props.selectedIds.length) { cancelSelection(); return; }
-  preview(props.selectedIds);
+  if (!resetTargetIds.value.length) return;
+  preview(resetTargetIds.value);
 }
 async function toggleAll() {
   if (selectingAll.value) return;
@@ -80,14 +81,15 @@ onBeforeUnmount(() => stopWatchingMenuDismissal());
   <div class="reset-actions" aria-label="图片管理">
     <template v-if="selecting">
       <span class="reset-selection-count">已选 {{ selectedIds.length }} 张</span>
-      <button type="button" class="reset-button" :disabled="selectingAll" @click="toggleAll"><CheckSquare :size="14" />{{ selectingAll ? '读取中…' : allSelected ? '取消全选' : '全选筛选结果' }}</button>
-      <button type="button" class="reset-button reset-selected" :disabled="selectingAll" @click="finishSelection"><RotateCcw :size="14" />结束多选</button>
-      <button type="button" class="reset-button" @click="cancelSelection"><X :size="14" />取消</button>
+      <button type="button" class="reset-button" :disabled="selectingAll" @click="toggleAll"><CheckSquare :size="14" />{{ selectingAll ? '读取中…' : allSelected ? '取消全选' : selectAllLabel }}</button>
+      <button type="button" class="reset-button reset-selected" :disabled="selectingAll || !resetTargetIds.length" :title="resetTargetIds.length ? '将所选已分类图片撤回为待标记，并可选择清理归档文件' : '所选图片均未分类，无需撤销'" @click="finishSelection"><RotateCcw :size="14" />撤销分类（{{ resetTargetIds.length }}）</button>
+      <slot name="extra-actions" />
+      <button type="button" class="reset-button" @click="cancelSelection"><X :size="14" />退出多选</button>
     </template>
     <details v-else-if="!triggerless && hasItems" ref="menu" class="reset-menu" @click="toggleMenu" @toggle="syncMenuDismissal" @keydown.esc.stop="closeMenu">
       <summary class="reset-button">管理<ChevronDown :size="13" /></summary>
       <div class="reset-menu-content">
-        <button type="button" :disabled="!filter.projectId" @click="startSelection"><CheckSquare :size="14" />撤销图片</button>
+        <button type="button" :disabled="!filter.projectId" @click="startSelection"><CheckSquare :size="14" />{{ menuItemLabel }}</button>
       </div>
     </details>
     <CaptureResetDialog v-if="open" :input="input" @close="open = false" @updated="emit('updated')" @started="started" />

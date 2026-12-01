@@ -69,6 +69,7 @@ const editTarget = ref<ProjectVersion | null>(null);
 const removalDialogOpen = ref(false);
 const removalTarget = ref<ProjectVersionInstallationView | null>(null);
 const scanningInstallationId = ref<string | null>(null);
+const unassignedTargetVersionId = ref("");
 
 let loadRequest = 0;
 
@@ -99,6 +100,36 @@ const selectedInstallations = computed(() => {
   return (overview.value?.installations ?? []).filter(
     (entry) => entry.installation.projectVersionId === versionId,
   );
+});
+
+const selectedPresentInstallations = computed(() =>
+  selectedInstallations.value.filter((entry) => entry.installation.status === "present"),
+);
+
+const selectedInstallationMetricsConflict = computed(() => {
+  const present = selectedPresentInstallations.value;
+  if (present.length < 2) return null;
+  const scripts = Array.from(
+    new Set(
+      present
+        .map((entry) => entry.detectedScriptVersion?.trim() || "")
+        .filter((value) => value.length > 0),
+    ),
+  );
+  const dialogues = Array.from(
+    new Set(
+      present
+        .map((entry) => entry.detectedDialogueCount)
+        .filter((value): value is number => value !== null),
+    ),
+  );
+  if (scripts.length <= 1 && dialogues.length <= 1) return null;
+  return {
+    scriptMismatch: scripts.length > 1,
+    dialogueMismatch: dialogues.length > 1,
+    scripts,
+    dialogues,
+  };
 });
 
 const unboundPresentInstallations = computed(() =>
@@ -162,6 +193,13 @@ async function loadOverview() {
     const next = await versionApi.getOverview(projectId.value);
     if (request !== loadRequest) return;
     overview.value = next;
+    if (
+      !unassignedTargetVersionId.value ||
+      !next.versions.some((entry) => entry.version.id === unassignedTargetVersionId.value)
+    ) {
+      unassignedTargetVersionId.value =
+        next.activeVersionId ?? next.versions[0]?.version.id ?? "";
+    }
     if (
       selectedVersionId.value &&
       next.versions.some((entry) => entry.version.id === selectedVersionId.value)
@@ -342,6 +380,60 @@ async function scanInstallationMetrics(entry: ProjectVersionInstallationView) {
     toast.error(describeError(error));
   } finally {
     scanningInstallationId.value = null;
+  }
+}
+
+async function assignAllUnassignedToVersion() {
+  if (!projectId.value || !overview.value || !unassignedTargetVersionId.value || busy.value) {
+    return;
+  }
+  const target = overview.value.versions.find(
+    (entry) => entry.version.id === unassignedTargetVersionId.value,
+  );
+  if (!target) return;
+  const count = overview.value.unassignedCaptureCount;
+  if (count <= 0) return;
+  const confirmed = window.confirm(
+    `确定将当前项目全部 ${count} 张「未归属版本」截图一键归属到版本「${target.version.versionLabel}」吗？\n\n仅更新数据库版本归属，不会移动或修改磁盘上的任何图片文件。`,
+  );
+  if (!confirmed) return;
+  busy.value = true;
+  try {
+    const updated = await versionApi.assignUnassignedCapturesVersion(
+      projectId.value,
+      target.version.id,
+    );
+    toast.success(`已将 ${updated} 张未归属截图归属至「${target.version.versionLabel}」`);
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function adoptInstallationMetricsAsVersion(entry: ProjectVersionInstallationView) {
+  if (!projectId.value || !selectedSummary.value || busy.value) return;
+  if (!entry.detectedScriptVersion && entry.detectedDialogueCount === null) return;
+  busy.value = true;
+  try {
+    await versionApi.updateVersion({
+      projectId: projectId.value,
+      versionId: selectedSummary.value.version.id,
+      ...(entry.detectedScriptVersion ? { scriptVersion: entry.detectedScriptVersion } : {}),
+      ...(entry.detectedDialogueCount !== null
+        ? {
+            dialogueCount: entry.detectedDialogueCount,
+            dialogueCountSource: "manual",
+          }
+        : {}),
+    });
+    toast.success(`已将「${entry.installation.directoryName}」的采集指标设为本版代表值`);
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
   }
 }
 
@@ -551,74 +643,6 @@ onMounted(() => void initialize());
 
             <section class="detail-card">
               <div class="detail-card-head">
-                <h3>版本素材与采集指标</h3>
-                <button
-                  type="button"
-                  class="secondary-action"
-                  @click="jumpToScreenshots(selectedSummary.version.id)"
-                >
-                  <Images :size="15" />在「截图」页查看本版
-                </button>
-              </div>
-
-              <div class="stats-grid">
-                <div class="stat-box">
-                  <span>已归档 / 总截图</span>
-                  <strong>
-                    {{ selectedSummary.archivedCaptureCount }} / {{ selectedSummary.totalCaptureCount }}
-                  </strong>
-                  <small v-if="selectedSummary.unarchivedCaptureCount > 0" class="warn-text">
-                    尚有 {{ selectedSummary.unarchivedCaptureCount }} 张未完成归档
-                  </small>
-                  <small v-else>全部已安全归档</small>
-                </div>
-                <div class="stat-box">
-                  <span>分类分布</span>
-                  <strong>人物 {{ selectedSummary.personCaptureCount }}</strong>
-                  <small>
-                    游戏截图 {{ selectedSummary.sceneCaptureCount }} · 收藏
-                    {{ selectedSummary.privateCaptureCount }} · 未分类
-                    {{ selectedSummary.unclassifiedCaptureCount }}
-                  </small>
-                </div>
-                <div class="stat-box">
-                  <span>归档记录体积</span>
-                  <strong>{{ formatArchiveBytes(selectedSummary.archivedBytes) }}</strong>
-                  <small>已计入 {{ selectedSummary.archivedBytesKnownCount }} 张归档规格</small>
-                </div>
-                <div class="stat-box">
-                  <span>脚本版本与对话数</span>
-                  <strong>{{ selectedSummary.version.scriptVersion || "未采集" }}</strong>
-                  <small>
-                    对话块：{{
-                      selectedSummary.version.dialogueCount !== null
-                        ? `${selectedSummary.version.dialogueCount.toLocaleString()}（${dialogueSourceLabel(selectedSummary.version.dialogueCountSource)}）`
-                        : "未采集"
-                    }}
-                  </small>
-                </div>
-              </div>
-            </section>
-
-            <section class="detail-card">
-              <div class="detail-card-head">
-                <div>
-                  <h3>游玩时长与挂机扣减</h3>
-                  <p class="card-desc">
-                    通过 Scene Vault 启动游戏时按进程树自动追踪时长（关闭本应用绝不关闭游戏），支持手动扣减挂机时间或补录历史时长。
-                  </p>
-                </div>
-              </div>
-              <PlaySessionPanel
-                :project-id="projectId"
-                :project-version-id="selectedSummary.version.id"
-                :versions="versionList"
-                @changed="loadOverview"
-              />
-            </section>
-
-            <section class="detail-card">
-              <div class="detail-card-head">
                 <div>
                   <h3>关联本机安装目录</h3>
                   <p class="card-desc">
@@ -633,6 +657,31 @@ onMounted(() => void initialize());
                 >
                   <FolderPlus :size="15" />添加并绑定目录
                 </button>
+              </div>
+
+              <div
+                v-if="selectedInstallationMetricsConflict"
+                class="install-conflict-banner"
+                role="status"
+              >
+                <ShieldAlert :size="16" />
+                <div>
+                  <strong>多份安装目录的采集指标存在差异</strong>
+                  <p>
+                    <template v-if="selectedInstallationMetricsConflict.scriptMismatch">
+                      脚本版本不一致（{{ selectedInstallationMetricsConflict.scripts.join(" / ") }}）；
+                    </template>
+                    <template v-if="selectedInstallationMetricsConflict.dialogueMismatch">
+                      对话数不一致（{{
+                        selectedInstallationMetricsConflict.dialogues
+                          .map((count) => count.toLocaleString())
+                          .join(" / ")
+                      }}
+                      句）；
+                    </template>
+                    若是同版本中/英文双版，可点「设为本版代表值」锁定展示口径；若误将不同发行版绑在同一版本，建议先解绑并拆分为独立版本。
+                  </p>
+                </div>
               </div>
 
               <div v-if="selectedInstallations.length" class="install-list">
@@ -681,6 +730,19 @@ onMounted(() => void initialize());
                     </span>
                   </div>
                   <div v-if="entry.installation.status === 'present'" class="install-actions">
+                    <button
+                      v-if="
+                        selectedPresentInstallations.length > 1 &&
+                        (entry.detectedScriptVersion || entry.detectedDialogueCount !== null)
+                      "
+                      type="button"
+                      class="secondary-action"
+                      :disabled="busy"
+                      title="以此安装目录的脚本版本与对话数作为本版代表值并锁定"
+                      @click="adoptInstallationMetricsAsVersion(entry)"
+                    >
+                      <CheckCircle2 :size="14" />设为本版代表值
+                    </button>
                     <button
                       v-if="entry.directoryExists"
                       type="button"
@@ -757,6 +819,74 @@ onMounted(() => void initialize());
 
             <section class="detail-card">
               <div class="detail-card-head">
+                <h3>版本素材与采集指标</h3>
+                <button
+                  type="button"
+                  class="secondary-action"
+                  @click="jumpToScreenshots(selectedSummary.version.id)"
+                >
+                  <Images :size="15" />在「截图」页查看本版
+                </button>
+              </div>
+
+              <div class="stats-grid">
+                <div class="stat-box">
+                  <span>已归档 / 总截图</span>
+                  <strong>
+                    {{ selectedSummary.archivedCaptureCount }} / {{ selectedSummary.totalCaptureCount }}
+                  </strong>
+                  <small v-if="selectedSummary.unarchivedCaptureCount > 0" class="warn-text">
+                    尚有 {{ selectedSummary.unarchivedCaptureCount }} 张未完成归档
+                  </small>
+                  <small v-else>全部已安全归档</small>
+                </div>
+                <div class="stat-box">
+                  <span>分类分布</span>
+                  <strong>人物 {{ selectedSummary.personCaptureCount }}</strong>
+                  <small>
+                    游戏截图 {{ selectedSummary.sceneCaptureCount }} · 收藏
+                    {{ selectedSummary.privateCaptureCount }} · 未分类
+                    {{ selectedSummary.unclassifiedCaptureCount }}
+                  </small>
+                </div>
+                <div class="stat-box">
+                  <span>归档记录体积</span>
+                  <strong>{{ formatArchiveBytes(selectedSummary.archivedBytes) }}</strong>
+                  <small>已计入 {{ selectedSummary.archivedBytesKnownCount }} 张归档规格</small>
+                </div>
+                <div class="stat-box">
+                  <span>脚本版本与对话数</span>
+                  <strong>{{ selectedSummary.version.scriptVersion || "未采集" }}</strong>
+                  <small>
+                    对话块：{{
+                      selectedSummary.version.dialogueCount !== null
+                        ? `${selectedSummary.version.dialogueCount.toLocaleString()}（${dialogueSourceLabel(selectedSummary.version.dialogueCountSource)}）`
+                        : "未采集"
+                    }}
+                  </small>
+                </div>
+              </div>
+            </section>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
+                  <h3>游玩时长与挂机扣减</h3>
+                  <p class="card-desc">
+                    通过 Scene Vault 启动游戏时按进程树自动追踪时长（关闭本应用绝不关闭游戏）；持续 5 分钟无键鼠输入或游戏在后台时自动扣减挂机时间，后续随时可手动编辑或补录历史时长。
+                  </p>
+                </div>
+              </div>
+              <PlaySessionPanel
+                :project-id="projectId"
+                :project-version-id="selectedSummary.version.id"
+                :versions="versionList"
+                @changed="loadOverview"
+              />
+            </section>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
                 <div>
                   <h3>版本随记（Markdown）</h3>
                   <p class="card-desc">
@@ -795,7 +925,7 @@ onMounted(() => void initialize());
               <div>
                 <h2>未归属版本与项目安装总览</h2>
                 <p class="detail-uuid">
-                  升级前的历史截图或共享截图目录中无法自动判定的图片统一归在这里，可在「截图」页按需补绑版本。
+                  升级前的历史截图或共享截图目录中无法自动判定的图片统一归在这里，可直接一键归属或到「截图」页按需拆分。
                 </p>
               </div>
               <div class="version-detail-actions">
@@ -808,6 +938,53 @@ onMounted(() => void initialize());
                 </button>
               </div>
             </header>
+
+            <section
+              v-if="overview.unassignedCaptureCount > 0"
+              class="detail-card unassigned-assign-card"
+            >
+              <div class="detail-card-head">
+                <div>
+                  <h3>一键归属未归属截图（{{ overview.unassignedCaptureCount }} 张）</h3>
+                  <p class="card-desc">
+                    仅更新数据库中的版本归属字段，不会移动或修改磁盘与 NAS 上的任何图片文件。
+                  </p>
+                </div>
+                <div v-if="overview.versions.length" class="unassigned-assign-controls">
+                  <select
+                    v-model="unassignedTargetVersionId"
+                    class="bind-select"
+                    :disabled="busy"
+                    aria-label="选择一键归属的目标版本"
+                  >
+                    <option
+                      v-for="ver in overview.versions"
+                      :key="ver.version.id"
+                      :value="ver.version.id"
+                    >
+                      {{ ver.version.versionLabel }}{{ ver.version.isActive ? "（当前）" : "" }}
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    class="primary-action compact-action"
+                    :disabled="busy || !unassignedTargetVersionId"
+                    @click="assignAllUnassignedToVersion"
+                  >
+                    <Layers :size="14" />一键全部归属
+                  </button>
+                </div>
+                <button
+                  v-else
+                  type="button"
+                  class="primary-action compact-action"
+                  :disabled="busy"
+                  @click="openCreateDialog"
+                >
+                  <Plus :size="14" />先新建一个版本
+                </button>
+              </div>
+            </section>
 
             <section class="detail-card">
               <div class="detail-card-head">
@@ -1363,6 +1540,43 @@ onMounted(() => void initialize());
   background: var(--card);
   color: var(--foreground);
   font-size: 12px;
+}
+
+.install-conflict-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warn) 8%, var(--card));
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.install-conflict-banner svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--warn);
+}
+
+.install-conflict-banner strong {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 13px;
+}
+
+.install-conflict-banner p {
+  margin: 0;
+  color: var(--muted-foreground);
+}
+
+.unassigned-assign-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .unbound-block {

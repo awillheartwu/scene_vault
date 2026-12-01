@@ -266,6 +266,11 @@ export const versionApi = {
       input: { projectId, projectVersionId, captureItemIds },
     }),
 
+  assignUnassignedCapturesVersion: (projectId: string, projectVersionId: string) =>
+    invoke<number>("assign_unassigned_captures_version", {
+      input: { projectId, projectVersionId },
+    }),
+
   suggestVersionLabel: (input: SuggestVersionLabelInput) =>
     invoke<VersionLabelSuggestion>("suggest_project_version_label", {
       input: {

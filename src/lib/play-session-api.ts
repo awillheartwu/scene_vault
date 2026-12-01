@@ -33,6 +33,8 @@ export interface PlaySession {
   checkpointAt: string;
   rawDurationSeconds: number;
   idleDeductionSeconds: number;
+  autoIdleSeconds: number;
+  idleManuallyEdited: boolean;
   effectiveDurationSeconds: number;
   source: PlaySessionSource;
   trackingMode: PlaySessionTrackingMode;

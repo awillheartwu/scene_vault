@@ -442,6 +442,8 @@ export interface CaptureResetInput {
   projectId: string;
   captureItemIds?: string[];
   sessionId?: string | null;
+  projectVersionId?: string | null;
+  unassignedVersionOnly?: boolean;
   characterId?: string | null;
   status?: string | null;
   includePrivate?: boolean;

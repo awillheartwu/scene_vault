@@ -1862,7 +1862,7 @@ onBeforeUnmount(() => {
               @click="selectedItemId = item.id"
               @contextmenu="onItemContext($event, item)"
             >
-              <button class="capture-card-select" type="button" :aria-label="`查看 ${pathFileName(item.sourcePath)}`">
+              <button class="capture-card-select" type="button" data-context-allow :aria-label="`查看 ${pathFileName(item.sourcePath)}`">
               <div class="thumb-image"><CaptureThumbnail :item="item" variant="destination" fallback-variant="source" /></div>
               <div class="thumb-status" :data-status="item.status">
                 <span class="status-dot" />{{ captureStatusLabel(item.status, item.failureStage) }}

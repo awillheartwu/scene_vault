@@ -72,7 +72,18 @@ const deleteTarget = ref<CaptureHistoryEntry | null>(null);
 const resetActions = ref<InstanceType<typeof CaptureResetActions> | null>(null);
 const resetSelectedIds = ref<string[]>([]);
 const resetSelecting = ref(false);
-const resetFilter = computed(() => ({ projectId: projectId.value, sessionId: sessionId.value || null, characterId: characterId.value || null, status: status.value || null, includePrivate: showPrivate.value }));
+const resetFilter = computed(() => ({
+  projectId: projectId.value,
+  sessionId: sessionId.value || null,
+  projectVersionId:
+    versionFilter.value && versionFilter.value !== "unassigned"
+      ? versionFilter.value
+      : null,
+  unassignedVersionOnly: versionFilter.value === "unassigned",
+  characterId: characterId.value || null,
+  status: status.value || null,
+  includePrivate: showPrivate.value,
+}));
 watch([projectId, sessionId, versionFilter, characterId, status, showPrivate], () => { resetSelectedIds.value = []; resetSelecting.value = false; });
 
 const selected = computed(() => entries.value.find((entry) => entry.id === selectedId.value) ?? entries.value[0] ?? null);
@@ -85,7 +96,32 @@ const selectedDestinationLine = computed(() =>
   describeArchiveImage(selected.value?.destinationImage ?? null),
 );
 
-const resetSelectableIds = computed(() => filtered.value.filter((entry) => entry.classification !== "unclassified").map((entry) => entry.id));
+const pageEntryIds = computed(() => filtered.value.map((entry) => entry.id));
+const unclassifiedPageIdSet = computed(
+  () =>
+    new Set(
+      filtered.value
+        .filter((entry) => entry.classification === "unclassified")
+        .map((entry) => entry.id),
+    ),
+);
+const resetEligibleSelectedIds = computed(() =>
+  resetSelectedIds.value.filter((id) => !unclassifiedPageIdSet.value.has(id)),
+);
+const allPageSelected = computed(
+  () =>
+    pageEntryIds.value.length > 0 &&
+    pageEntryIds.value.every((id) => resetSelectedIds.value.includes(id)),
+);
+
+function toggleSelectPage() {
+  if (allPageSelected.value) {
+    const pageSet = new Set(pageEntryIds.value);
+    resetSelectedIds.value = resetSelectedIds.value.filter((id) => !pageSet.has(id));
+  } else {
+    resetSelectedIds.value = Array.from(new Set([...resetSelectedIds.value, ...pageEntryIds.value]));
+  }
+}
 
 let pendingRouteVersion: string | null = null;
 
@@ -208,7 +244,6 @@ function onEntryClick(entry: CaptureHistoryEntry) {
     selectEntry(entry);
     return;
   }
-  if (entry.classification === "unclassified") return;
   selectedId.value = entry.id;
   resetSelectedIds.value = resetSelectedIds.value.includes(entry.id)
     ? resetSelectedIds.value.filter((id) => id !== entry.id)
@@ -427,23 +462,48 @@ onBeforeUnmount(() => {
 
       <div class="history-pagination-row">
         <div class="history-batch-bar">
-          <CaptureResetActions class="history-reset-actions" ref="resetActions" v-model:selecting="resetSelecting" :has-items="resetSelectableIds.length > 0" :filter="resetFilter" :selected-ids="resetSelectedIds" :selectable-ids="resetSelectableIds" @clear="resetSelectedIds = []" @select-all="resetSelectedIds = $event" @updated="load" />
-          <div v-if="resetSelecting && resetSelectedIds.length > 0 && versions.length > 0" class="history-batch-version">
-            <select v-model="batchAssignTargetVersion" :disabled="assigningVersion" aria-label="批量归属目标版本">
-              <option value="">设为未归属</option>
-              <option v-for="version in versions" :key="version.id" :value="version.id">
-                {{ version.versionLabel }}
-              </option>
-            </select>
-            <button
-              type="button"
-              class="secondary-action"
-              :disabled="assigningVersion"
-              @click="assignVersionToItems(resetSelectedIds, batchAssignTargetVersion || null)"
-            >
-              <Layers :size="14" />批量归属版本（{{ resetSelectedIds.length }}）
-            </button>
-          </div>
+          <CaptureResetActions
+            class="history-reset-actions"
+            ref="resetActions"
+            v-model:selecting="resetSelecting"
+            menu-item-label="批量操作（撤销 / 迁移版本）"
+            select-all-label="全选筛选可撤销"
+            :has-items="filtered.length > 0"
+            :filter="resetFilter"
+            :selected-ids="resetSelectedIds"
+            :reset-ids="resetEligibleSelectedIds"
+            :selectable-ids="pageEntryIds"
+            @clear="resetSelectedIds = []"
+            @select-all="resetSelectedIds = $event"
+            @updated="load"
+          >
+            <template #extra-actions>
+              <button
+                type="button"
+                class="secondary-action history-batch-btn"
+                :disabled="!pageEntryIds.length"
+                @click="toggleSelectPage"
+              >
+                {{ allPageSelected ? "取消本页" : "全选本页" }}
+              </button>
+              <div v-if="versions.length > 0" class="history-batch-version">
+                <select v-model="batchAssignTargetVersion" :disabled="assigningVersion" aria-label="批量归属目标版本">
+                  <option value="">设为未归属</option>
+                  <option v-for="version in versions" :key="version.id" :value="version.id">
+                    {{ version.versionLabel }}
+                  </option>
+                </select>
+                <button
+                  type="button"
+                  class="secondary-action history-batch-btn"
+                  :disabled="assigningVersion || !resetSelectedIds.length"
+                  @click="assignVersionToItems(resetSelectedIds, batchAssignTargetVersion || null)"
+                >
+                  <Layers :size="14" />迁移版本（{{ resetSelectedIds.length }}）
+                </button>
+              </div>
+            </template>
+          </CaptureResetActions>
         </div>
         <PaginationControls
           v-if="total > 0"
@@ -466,8 +526,8 @@ onBeforeUnmount(() => {
             @click="onEntryClick(entry)"
             @contextmenu="onEntryContext($event, entry)"
           >
-            <input v-if="resetSelecting" class="history-selection" :disabled="entry.classification === 'unclassified'" v-model="resetSelectedIds" type="checkbox" :value="entry.id" :aria-label="`勾选重置 ${pathFileName(entry.sourcePath)}`" @click.stop @keydown.stop />
-            <button type="button" class="history-row-select" :aria-label="`查看 ${pathFileName(entry.sourcePath)}`">
+            <input v-if="resetSelecting" class="history-selection" v-model="resetSelectedIds" type="checkbox" :value="entry.id" :aria-label="`勾选 ${pathFileName(entry.sourcePath)}`" @click.stop @keydown.stop />
+            <button type="button" class="history-row-select" data-context-allow :aria-label="`查看 ${pathFileName(entry.sourcePath)}`">
             <div class="history-thumb"><CaptureThumbnail :item="entry" variant="destination" fallback-variant="source" /></div>
             <div class="history-main">
               <strong>{{ pathFileName(entry.sourcePath) }}</strong>
@@ -613,9 +673,10 @@ onBeforeUnmount(() => {
 .history-project-filter :deep(.project-select-trigger) { width: 260px; max-width: 100%; flex: 1; }
 .history-batch-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .history-batch-version { display: inline-flex; align-items: center; gap: 6px; }
+.history-batch-btn { min-height: 32px; padding: 5px 10px; font-size: 12px; }
 .history-batch-version select,
 .detail-version-assign select {
-  height: 30px;
+  height: 32px;
   padding: 0 8px;
   border-radius: var(--radius-control);
   border: 1px solid var(--input);
