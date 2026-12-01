@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { Camera, FolderKanban, History, Moon, Settings, Sun, UserRound, Vault } from "@lucide/vue";
+import {
+  Camera,
+  FolderKanban,
+  Images,
+  Layers,
+  Moon,
+  Settings,
+  Sun,
+  UserRound,
+  Vault,
+} from "@lucide/vue";
 import { useAppStore } from "@/stores/app";
 import { version as appVersion } from "../../../src-tauri/tauri.conf.json";
 
@@ -17,14 +27,19 @@ const menus = [
     icon: Camera,
   },
   {
-    name: "工作台",
+    name: "版本",
+    path: "/versions",
+    icon: Layers,
+  },
+  {
+    name: "人物",
     path: "/workbench",
     icon: UserRound,
   },
   {
-    name: "历史",
+    name: "截图",
     path: "/history",
-    icon: History,
+    icon: Images,
   },
   {
     name: "设置",

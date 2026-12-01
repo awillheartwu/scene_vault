@@ -2,8 +2,9 @@
 import CaptureResetActions from '@/components/capture/CaptureResetActions.vue';
 import { describeError } from '@/lib/vision-errors';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useRoute } from "vue-router";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Archive, ExternalLink, Eye, EyeOff, FileClock, Filter, Image, RefreshCw, Sparkles, Trash2, UserRound } from "@lucide/vue";
+import { Archive, ExternalLink, Eye, EyeOff, FileClock, Filter, Image, Layers, RefreshCw, Sparkles, Trash2, UserRound } from "@lucide/vue";
 import CaptureThumbnail from "@/components/capture/CaptureThumbnail.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
 import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
@@ -35,7 +36,10 @@ import {
   describeSourceImage,
   formatResolution,
 } from "@/lib/image-facts";
+import { versionApi, type ProjectVersion } from "@/lib/version-api";
+import { toast } from "@/lib/toast";
 
+const route = useRoute();
 const { isWideLayout } = useAdaptiveLayout();
 const CURRENT_PROJECT_KEY = "scene-vault.capture.project";
 
@@ -43,10 +47,14 @@ const projects = ref<Project[]>([]);
 const { engineVersions, refreshEngineBadges } = useProjectEngineBadges();
 const sessions = ref<CaptureSession[]>([]);
 const characters = ref<Character[]>([]);
+const versions = ref<ProjectVersion[]>([]);
 const projectId = ref("");
 const sessionId = ref("");
+const versionFilter = ref("");
 const status = ref("");
 const characterId = ref("");
+const assigningVersion = ref(false);
+const batchAssignTargetVersion = ref("");
 const entries = ref<CaptureHistoryEntry[]>([]);
 const page = ref(1);
 const pageSize = ref(100);
@@ -65,7 +73,7 @@ const resetActions = ref<InstanceType<typeof CaptureResetActions> | null>(null);
 const resetSelectedIds = ref<string[]>([]);
 const resetSelecting = ref(false);
 const resetFilter = computed(() => ({ projectId: projectId.value, sessionId: sessionId.value || null, characterId: characterId.value || null, status: status.value || null, includePrivate: showPrivate.value }));
-watch([projectId, sessionId, characterId, status, showPrivate], () => { resetSelectedIds.value = []; resetSelecting.value = false; });
+watch([projectId, sessionId, versionFilter, characterId, status, showPrivate], () => { resetSelectedIds.value = []; resetSelecting.value = false; });
 
 const selected = computed(() => entries.value.find((entry) => entry.id === selectedId.value) ?? entries.value[0] ?? null);
 const filtered = computed(() => entries.value);
@@ -79,33 +87,81 @@ const selectedDestinationLine = computed(() =>
 
 const resetSelectableIds = computed(() => filtered.value.filter((entry) => entry.classification !== "unclassified").map((entry) => entry.id));
 
+let pendingRouteVersion: string | null = null;
+
 async function initialize() {
   void refreshEngineBadges();
   projects.value = await captureApi.listProjects();
+  const queryProjectId =
+    typeof route.query.projectId === "string" ? route.query.projectId : null;
+  pendingRouteVersion =
+    typeof route.query.version === "string" && route.query.version.trim()
+      ? route.query.version.trim()
+      : null;
   const savedProjectId = localStorage.getItem(CURRENT_PROJECT_KEY);
-  projectId.value = projects.value.some((project) => project.id === savedProjectId)
-    ? savedProjectId!
-    : projects.value[0]?.id ?? "";
+  if (queryProjectId && projects.value.some((project) => project.id === queryProjectId)) {
+    projectId.value = queryProjectId;
+  } else {
+    projectId.value = projects.value.some((project) => project.id === savedProjectId)
+      ? savedProjectId!
+      : projects.value[0]?.id ?? "";
+  }
   await loadProjectFilters();
 }
 
 async function loadProjectFilters() {
   sessionId.value = "";
   characterId.value = "";
+  versionFilter.value = pendingRouteVersion ?? "";
+  pendingRouteVersion = null;
+  batchAssignTargetVersion.value = "";
   if (!projectId.value) {
     sessions.value = [];
     characters.value = [];
+    versions.value = [];
     entries.value = [];
     total.value = 0;
     return;
   }
   localStorage.setItem(CURRENT_PROJECT_KEY, projectId.value);
-  [sessions.value, characters.value] = await Promise.all([
+  const [nextSessions, nextCharacters, versionOverview] = await Promise.all([
     captureApi.listSessions(projectId.value),
     captureApi.listCharacters(projectId.value),
+    versionApi.getOverview(projectId.value).catch(() => null),
   ]);
+  sessions.value = nextSessions;
+  characters.value = nextCharacters;
+  versions.value = versionOverview?.versions.map((item) => item.version) ?? [];
+  if (
+    versionFilter.value &&
+    versionFilter.value !== "unassigned" &&
+    !versions.value.some((version) => version.id === versionFilter.value)
+  ) {
+    versionFilter.value = "";
+  }
   page.value = 1;
   await load();
+}
+
+async function assignVersionToItems(captureItemIds: string[], targetVersionId: string | null) {
+  if (!projectId.value || !captureItemIds.length) return;
+  assigningVersion.value = true;
+  try {
+    const updated = await versionApi.assignCapturesVersion(
+      projectId.value,
+      targetVersionId,
+      captureItemIds,
+    );
+    const label = targetVersionId
+      ? versions.value.find((version) => version.id === targetVersionId)?.versionLabel ?? "指定版本"
+      : "未归属版本";
+    toast.success(`已将 ${updated} 张截图归属至「${label}」`);
+    await load();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    assigningVersion.value = false;
+  }
 }
 
 let loadRequest = 0;
@@ -120,6 +176,11 @@ async function load() {
       status: status.value || null,
       sessionId: sessionId.value || null,
       characterId: characterId.value || null,
+      projectVersionId:
+        versionFilter.value && versionFilter.value !== "unassigned"
+          ? versionFilter.value
+          : null,
+      unassignedVersionOnly: versionFilter.value === "unassigned",
       limit: pageSize.value,
       offset: (page.value - 1) * pageSize.value,
       includePrivate: showPrivate.value,
@@ -283,7 +344,7 @@ async function reveal(path: string | null) {
 }
 
 watch(projectId, loadProjectFilters);
-watch([sessionId, characterId, status], () => {
+watch([sessionId, versionFilter, characterId, status], () => {
   page.value = 1;
   void load();
 });
@@ -353,6 +414,7 @@ onBeforeUnmount(() => {
       <div class="history-filters" aria-label="历史筛选">
         <Filter :size="17" />
         <div class="history-project-filter"><span>项目</span><ProjectSelect v-model="projectId" :projects="projects" :engine-versions="engineVersions" label="历史项目" @open="refreshEngineBadges" /></div>
+        <label>版本<select v-model="versionFilter"><option value="">全部版本</option><option value="unassigned">未归属版本</option><option v-for="version in versions" :key="version.id" :value="version.id">{{ version.versionLabel }}</option></select></label>
         <label>会话<select v-model="sessionId"><option value="">全部会话</option><option v-for="session in sessions" :key="session.id" :value="session.id">{{ new Date(session.startedAt).toLocaleString() }}</option></select></label>
         <label>状态<select v-model="status"><option value="">全部状态</option><option value="awaiting_label">等待标记</option><option value="queued">排队中</option><option value="processing">处理中</option><option value="archive_pending">等待归档</option><option value="completed">已完成</option><option value="failed">失败</option></select></label>
         <label>角色<select v-model="characterId"><option value="">全部角色</option><option v-for="character in characters" :key="character.id" :value="character.id">{{ character.name }}</option></select></label>
@@ -364,7 +426,25 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="history-pagination-row">
-        <CaptureResetActions class="history-reset-actions" ref="resetActions" v-model:selecting="resetSelecting" :has-items="resetSelectableIds.length > 0" :filter="resetFilter" :selected-ids="resetSelectedIds" :selectable-ids="resetSelectableIds" @clear="resetSelectedIds = []" @select-all="resetSelectedIds = $event" @updated="load" />
+        <div class="history-batch-bar">
+          <CaptureResetActions class="history-reset-actions" ref="resetActions" v-model:selecting="resetSelecting" :has-items="resetSelectableIds.length > 0" :filter="resetFilter" :selected-ids="resetSelectedIds" :selectable-ids="resetSelectableIds" @clear="resetSelectedIds = []" @select-all="resetSelectedIds = $event" @updated="load" />
+          <div v-if="resetSelecting && resetSelectedIds.length > 0 && versions.length > 0" class="history-batch-version">
+            <select v-model="batchAssignTargetVersion" :disabled="assigningVersion" aria-label="批量归属目标版本">
+              <option value="">设为未归属</option>
+              <option v-for="version in versions" :key="version.id" :value="version.id">
+                {{ version.versionLabel }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="secondary-action"
+              :disabled="assigningVersion"
+              @click="assignVersionToItems(resetSelectedIds, batchAssignTargetVersion || null)"
+            >
+              <Layers :size="14" />批量归属版本（{{ resetSelectedIds.length }}）
+            </button>
+          </div>
+        </div>
         <PaginationControls
           v-if="total > 0"
           :page="page"
@@ -391,7 +471,10 @@ onBeforeUnmount(() => {
             <div class="history-thumb"><CaptureThumbnail :item="entry" /></div>
             <div class="history-main">
               <strong>{{ pathFileName(entry.sourcePath) }}</strong>
-              <span>{{ new Date(entry.capturedAt).toLocaleString() }} · {{ entry.projectName }}</span>
+              <span>
+                {{ new Date(entry.capturedAt).toLocaleString() }} · {{ entry.projectName }}
+                <template v-if="entry.versionLabel"> · {{ entry.versionLabel }}</template>
+              </span>
             </div>
             <div class="history-character"><UserRound :size="15" /><span>{{ entry.characterName || "未标记" }}</span></div>
             <div class="history-media">
@@ -445,6 +528,28 @@ onBeforeUnmount(() => {
                 <dd :data-state="issue.state">{{ issue.label }}</dd>
               </div>
               <div><dt>角色</dt><dd>{{ selected.characterName || "未标记" }}</dd></div>
+              <div>
+                <dt>版本</dt>
+                <dd class="detail-version-assign">
+                  <Layers :size="13" aria-hidden="true" />
+                  <select
+                    :value="selected.projectVersionId ?? ''"
+                    :disabled="assigningVersion"
+                    aria-label="修改截图归属版本"
+                    @change="
+                      assignVersionToItems(
+                        [selected.id],
+                        ($event.target as HTMLSelectElement).value || null,
+                      )
+                    "
+                  >
+                    <option value="">未归属版本</option>
+                    <option v-for="version in versions" :key="version.id" :value="version.id">
+                      {{ version.versionLabel }}
+                    </option>
+                  </select>
+                </dd>
+              </div>
               <div v-if="selectedSourceLine"><dt>原图</dt><dd>{{ selectedSourceLine }}</dd></div>
               <div v-if="selectedDestinationLine">
                 <dt>归档图</dt>
@@ -505,6 +610,19 @@ onBeforeUnmount(() => {
 .history-project-filter { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: 6px; color: var(--muted-foreground); font-size: 12px; }
 .history-project-filter > span { flex: none; }
 .history-project-filter :deep(.project-select-trigger) { width: 260px; max-width: 100%; flex: 1; }
+.history-batch-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.history-batch-version { display: inline-flex; align-items: center; gap: 6px; }
+.history-batch-version select,
+.detail-version-assign select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--input);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 12px;
+}
+.detail-version-assign { display: inline-flex; align-items: center; gap: 6px; }
 
 .history-page > :deep(.page-header) {
   flex: none;

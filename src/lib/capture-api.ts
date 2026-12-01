@@ -354,6 +354,7 @@ export interface CaptureSession {
   status: "active" | "completed" | "cancelled";
   startedAt: string;
   endedAt: string | null;
+  projectVersionId?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -400,6 +401,7 @@ export interface CaptureItem {
   faceDetectionMode?: string;
   id: string;
   projectId: string;
+  projectVersionId?: string | null;
   sessionId: string;
   assetId: string | null;
   characterId: string | null;
@@ -465,6 +467,8 @@ export interface ResetJob {
 export interface CaptureHistoryEntry extends CaptureItem {
   projectId: string;
   projectName: string;
+  projectVersionId?: string | null;
+  versionLabel?: string | null;
   sessionStatus: string;
   characterName: string | null;
   /** Parsed facts for the original and archived file, when recorded. */
@@ -932,9 +936,12 @@ export const captureApi = {
     }),
   listSessions: (projectId: string) =>
     invoke<CaptureSession[]>("list_capture_sessions", { projectId }),
-  startSession: (projectId: string) =>
+  startSession: (projectId: string, projectVersionId?: string | null) =>
     invoke<StartCaptureSessionResult>("start_capture_session", {
-      input: { projectId },
+      input: {
+        projectId,
+        ...(projectVersionId ? { projectVersionId } : {}),
+      },
     }),
   listProjectRecentCaptures: (projectId: string, limit?: number) =>
     invoke<CaptureItem[]>("list_project_recent_captures", {
@@ -1038,6 +1045,8 @@ export const captureApi = {
     status?: string | null;
     sessionId?: string | null;
     characterId?: string | null;
+    projectVersionId?: string | null;
+    unassignedVersionOnly?: boolean;
     limit?: number;
     offset?: number;
     includePrivate?: boolean;
@@ -1048,6 +1057,8 @@ export const captureApi = {
         sessionId: input.sessionId ?? null,
         characterId: input.characterId ?? null,
         status: input.status ?? null,
+        projectVersionId: input.projectVersionId ?? null,
+        unassignedVersionOnly: input.unassignedVersionOnly ?? false,
         limit: input.limit,
         offset: input.offset,
         includePrivate: input.includePrivate,

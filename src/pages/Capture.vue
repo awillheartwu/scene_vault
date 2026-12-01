@@ -63,6 +63,7 @@ import {
 } from "@/components/ui/dialog";
 import ProjectRenameDialog from "@/components/project/ProjectRenameDialog.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
+import CaptureVersionBar from "@/components/version/CaptureVersionBar.vue";
 import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
 import {
   captureApi,
@@ -115,6 +116,7 @@ const engineOnline = computed(
     runtime.value?.engineStatus === "configured" || runtime.value?.engineStatus === "sidecar",
 );
 const projectId = ref("");
+const activeVersionId = ref<string | null>(null);
 const sourceDirs = ref<ProjectSourceDirectory[]>([]);
 const sourceDirectoriesOpen = ref(false);
 const projectDestination = ref("");
@@ -1084,7 +1086,7 @@ async function startSession() {
     return;
   }
   await runBusy(async () => {
-    const result = await captureApi.startSession(projectId.value);
+    const result = await captureApi.startSession(projectId.value, activeVersionId.value);
     sessions.value.unshift(result.session);
     items.value = [];
     deferredImportCount.value = 0;
@@ -1560,6 +1562,11 @@ onBeforeUnmount(() => {
             <input v-model="newProjectName" autofocus aria-label="项目名称" placeholder="项目名称" />
             <button type="submit">创建</button>
           </form>
+          <CaptureVersionBar
+            :project-id="projectId"
+            :disabled="busy"
+            @active-changed="activeVersionId = $event"
+          />
         </section>
 
         <section class="session-stage sources-stage" aria-labelledby="session-sources-title">

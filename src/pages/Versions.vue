@@ -1,0 +1,1214 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import {
+  Archive,
+  CheckCircle2,
+  FolderOpen,
+  FolderPlus,
+  HardDrive,
+  Images,
+  Layers,
+  Link2,
+  Link2Off,
+  Pencil,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+} from "@lucide/vue";
+import PageHeader from "@/components/layout/PageHeader.vue";
+import ProjectSelect from "@/components/project/ProjectSelect.vue";
+import InstallationRemovalDialog from "@/components/version/InstallationRemovalDialog.vue";
+import VersionEditDialog from "@/components/version/VersionEditDialog.vue";
+import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
+import {
+  captureApi,
+  pickDirectory,
+  revealPath,
+  type Project,
+} from "@/lib/capture-api";
+import { toast } from "@/lib/toast";
+import {
+  dialogueSourceLabel,
+  formatArchiveBytes,
+  versionApi,
+  type ProjectVersion,
+  type ProjectVersionInstallationView,
+  type ProjectVersionOverview,
+  type ProjectVersionSummary,
+  type RemoveInstallationResult,
+} from "@/lib/version-api";
+import { describeError } from "@/lib/vision-errors";
+
+const CURRENT_PROJECT_KEY = "scene-vault.capture.project";
+
+const route = useRoute();
+const router = useRouter();
+const { engineVersions, refreshEngineBadges } = useProjectEngineBadges();
+
+const projects = ref<Project[]>([]);
+const projectId = ref("");
+const overview = ref<ProjectVersionOverview | null>(null);
+const selectedVersionId = ref<string | null>(null);
+const loading = ref(false);
+const busy = ref(false);
+const errorMessage = ref("");
+
+const editDialogOpen = ref(false);
+const editTarget = ref<ProjectVersion | null>(null);
+const removalDialogOpen = ref(false);
+const removalTarget = ref<ProjectVersionInstallationView | null>(null);
+
+let loadRequest = 0;
+
+const selectedSummary = computed<ProjectVersionSummary | null>(() => {
+  if (!overview.value) return null;
+  if (selectedVersionId.value === null) return null;
+  return (
+    overview.value.versions.find((entry) => entry.version.id === selectedVersionId.value) ??
+    null
+  );
+});
+
+const presentInstallations = computed(() =>
+  (overview.value?.installations ?? []).filter(
+    (entry) => entry.installation.status === "present",
+  ),
+);
+
+const removedInstallations = computed(() =>
+  (overview.value?.installations ?? []).filter(
+    (entry) => entry.installation.status === "removed",
+  ),
+);
+
+const selectedInstallations = computed(() => {
+  if (!selectedSummary.value) return [];
+  const versionId = selectedSummary.value.version.id;
+  return (overview.value?.installations ?? []).filter(
+    (entry) => entry.installation.projectVersionId === versionId,
+  );
+});
+
+const unboundPresentInstallations = computed(() =>
+  presentInstallations.value.filter(
+    (entry) => entry.installation.projectVersionId === null,
+  ),
+);
+
+const activeVersionLabel = computed(() => {
+  const id = overview.value?.activeVersionId;
+  if (!id) return "未指定";
+  return (
+    overview.value?.versions.find((entry) => entry.version.id === id)?.version.versionLabel ??
+    "未指定"
+  );
+});
+
+async function initialize() {
+  void refreshEngineBadges();
+  loading.value = true;
+  errorMessage.value = "";
+  try {
+    projects.value = await captureApi.listProjects();
+    const queryProjectId =
+      typeof route.query.projectId === "string" ? route.query.projectId : null;
+    const savedProjectId = localStorage.getItem(CURRENT_PROJECT_KEY);
+    if (queryProjectId && projects.value.some((project) => project.id === queryProjectId)) {
+      projectId.value = queryProjectId;
+    } else if (savedProjectId && projects.value.some((project) => project.id === savedProjectId)) {
+      projectId.value = savedProjectId;
+    } else {
+      projectId.value = projects.value[0]?.id ?? "";
+    }
+    await loadOverview();
+  } catch (error) {
+    errorMessage.value = describeError(error);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function loadOverview() {
+  const request = ++loadRequest;
+  if (!projectId.value) {
+    overview.value = null;
+    selectedVersionId.value = null;
+    return;
+  }
+  localStorage.setItem(CURRENT_PROJECT_KEY, projectId.value);
+  loading.value = true;
+  errorMessage.value = "";
+  try {
+    const next = await versionApi.getOverview(projectId.value);
+    if (request !== loadRequest) return;
+    overview.value = next;
+    if (
+      selectedVersionId.value &&
+      next.versions.some((entry) => entry.version.id === selectedVersionId.value)
+    ) {
+      return;
+    }
+    selectedVersionId.value = next.activeVersionId ?? next.versions[0]?.version.id ?? null;
+  } catch (error) {
+    if (request === loadRequest) errorMessage.value = describeError(error);
+  } finally {
+    if (request === loadRequest) loading.value = false;
+  }
+}
+
+function openCreateDialog() {
+  editTarget.value = null;
+  editDialogOpen.value = true;
+}
+
+function openEditDialog(version: ProjectVersion) {
+  editTarget.value = version;
+  editDialogOpen.value = true;
+}
+
+function onVersionSaved(version: ProjectVersion) {
+  toast.success(editTarget.value ? `已更新版本「${version.versionLabel}」` : `已创建版本「${version.versionLabel}」`);
+  selectedVersionId.value = version.id;
+  void loadOverview();
+}
+
+async function setActive(versionId: string | null) {
+  if (!projectId.value) return;
+  busy.value = true;
+  try {
+    await versionApi.setActiveVersion(projectId.value, versionId);
+    toast.success(versionId ? "已切换为当前活跃版本" : "已取消当前活跃版本");
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function toggleArchiveStatus(version: ProjectVersion) {
+  if (!projectId.value) return;
+  busy.value = true;
+  try {
+    const nextStatus = version.status === "archived" ? "active" : "archived";
+    await versionApi.updateVersion({
+      projectId: projectId.value,
+      versionId: version.id,
+      status: nextStatus,
+    });
+    toast.success(nextStatus === "archived" ? "已标为只读归档保留" : "已恢复为正常使用");
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function deleteVersion(summary: ProjectVersionSummary) {
+  if (!projectId.value) return;
+  const confirmed = window.confirm(
+    `确定删除版本「${summary.version.versionLabel}」吗？\n\n该版本下的 ${summary.totalCaptureCount} 张截图不会被删除，但会转为「未归属版本」。`,
+  );
+  if (!confirmed) return;
+  busy.value = true;
+  try {
+    await versionApi.deleteVersion(projectId.value, summary.version.id);
+    toast.success(`已删除版本「${summary.version.versionLabel}」`);
+    if (selectedVersionId.value === summary.version.id) {
+      selectedVersionId.value = null;
+    }
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function bindExistingInstallation(
+  entry: ProjectVersionInstallationView,
+  versionId: string | null,
+) {
+  if (!projectId.value) return;
+  busy.value = true;
+  try {
+    await versionApi.bindInstallation({
+      projectId: projectId.value,
+      projectVersionId: versionId,
+      engineIntegrationId: entry.installation.engineIntegrationId,
+      installDirectory: entry.installation.engineIntegrationId
+        ? null
+        : entry.installation.installDirectory,
+    });
+    toast.success(versionId ? "已关联安装目录到当前版本" : "已解除安装目录的版本关联");
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function pickAndBindDirectory(versionId: string | null) {
+  if (!projectId.value) return;
+  const dir = await pickDirectory();
+  if (!dir) return;
+  busy.value = true;
+  try {
+    await versionApi.bindInstallation({
+      projectId: projectId.value,
+      projectVersionId: versionId,
+      installDirectory: dir,
+    });
+    toast.success("已登记并绑定本机安装目录");
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
+function openRemovalPreflight(entry: ProjectVersionInstallationView) {
+  removalTarget.value = entry;
+  removalDialogOpen.value = true;
+}
+
+function onInstallationRemoved(result: RemoveInstallationResult) {
+  const bridgeNote = result.bridgeUninstalled ? "并卸载了 Bridge 插件" : "";
+  toast.success(`已安全移除安装记录${bridgeNote}，版本历史与归档图已完整保留`);
+  void loadOverview();
+}
+
+function jumpToScreenshots(version: string) {
+  if (!projectId.value) return;
+  void router.push({
+    path: "/history",
+    query: { projectId: projectId.value, version },
+  });
+}
+
+async function revealDirectory(path: string) {
+  try {
+    await revealPath(path);
+  } catch (error) {
+    toast.error(describeError(error));
+  }
+}
+
+watch(projectId, () => void loadOverview());
+onMounted(() => void initialize());
+</script>
+
+<template>
+  <section class="versions-page">
+    <PageHeader
+      eyebrow="游玩档案与复盘"
+      title="版本"
+      description="按游戏发行版本管理截图归属、归档体积与安装目录安全移除；后续随记、游玩时长与外部连接器将直接汇入此页。"
+    >
+      <template #actions>
+        <div class="versions-header-actions">
+          <ProjectSelect
+            v-model="projectId"
+            :projects="projects"
+            :engine-versions="engineVersions"
+            label="当前项目"
+            @open="refreshEngineBadges"
+          />
+          <button
+            type="button"
+            class="primary-action"
+            :disabled="!projectId || busy"
+            @click="openCreateDialog"
+          >
+            <Plus :size="16" />新建版本
+          </button>
+          <button
+            type="button"
+            class="secondary-action"
+            :disabled="!projectId || loading"
+            @click="loadOverview"
+          >
+            <RefreshCw :size="16" :class="{ 'animate-spin': loading }" />刷新
+          </button>
+        </div>
+      </template>
+    </PageHeader>
+
+    <div v-if="errorMessage" class="capture-alert" role="alert">{{ errorMessage }}</div>
+
+    <div v-if="!projectId && !loading" class="versions-empty-card">
+      <Layers :size="28" />
+      <h3>尚未选择项目</h3>
+      <p>请先在「项目」页创建一个游戏项目，即可按版本记录游玩历史。</p>
+    </div>
+
+    <template v-else-if="overview">
+      <div class="versions-summary-strip" aria-label="作品版本汇总">
+        <article class="metric-tile">
+          <span class="metric-label"><Layers :size="14" />已记录版本</span>
+          <strong class="metric-value">{{ overview.totalVersionCount }}</strong>
+          <span class="metric-sub">当前活跃：{{ activeVersionLabel }}</span>
+        </article>
+        <article class="metric-tile">
+          <span class="metric-label"><Images :size="14" />已归档截图</span>
+          <strong class="metric-value">{{ overview.totalArchivedCaptureCount }}</strong>
+          <span class="metric-sub">
+            未归属版本：{{ overview.unassignedCaptureCount }} 张
+          </span>
+        </article>
+        <article class="metric-tile">
+          <span class="metric-label"><HardDrive :size="14" />归档记录体积</span>
+          <strong class="metric-value">{{ formatArchiveBytes(overview.totalArchivedBytes) }}</strong>
+          <span class="metric-sub">来自数据库已记录归档规格（零扫盘）</span>
+        </article>
+        <article class="metric-tile">
+          <span class="metric-label"><FolderOpen :size="14" />本机安装目录</span>
+          <strong class="metric-value">{{ presentInstallations.length }}</strong>
+          <span class="metric-sub">已移除历史安装：{{ removedInstallations.length }} 个</span>
+        </article>
+      </div>
+
+      <div class="versions-workspace">
+        <aside class="versions-rail" aria-label="版本列表">
+          <button
+            type="button"
+            class="version-card unassigned-card"
+            :class="{ selected: selectedVersionId === null }"
+            @click="selectedVersionId = null"
+          >
+            <div class="version-card-top">
+              <strong>未归属版本 / 项目安装总览</strong>
+              <span class="version-pill muted">{{ overview.unassignedCaptureCount }} 张</span>
+            </div>
+            <div class="version-card-meta">
+              <span>已归档 {{ overview.unassignedArchivedCaptureCount }} 张</span>
+              <span>{{ formatArchiveBytes(overview.unassignedArchivedBytes) }}</span>
+            </div>
+          </button>
+
+          <div v-if="!overview.versions.length" class="rail-empty">
+            <p>还没有版本记录。点右上角「新建版本」开始按发行版归档。</p>
+          </div>
+
+          <button
+            v-for="entry in overview.versions"
+            :key="entry.version.id"
+            type="button"
+            class="version-card"
+            :class="{ selected: selectedVersionId === entry.version.id }"
+            @click="selectedVersionId = entry.version.id"
+          >
+            <div class="version-card-top">
+              <strong class="version-name">{{ entry.version.versionLabel }}</strong>
+              <div class="version-badges">
+                <span v-if="entry.version.isActive" class="version-pill active">当前</span>
+                <span v-if="entry.version.status === 'archived'" class="version-pill muted">
+                  归档
+                </span>
+              </div>
+            </div>
+            <div class="version-card-meta">
+              <span>{{ entry.archivedCaptureCount }} / {{ entry.totalCaptureCount }} 张已归档</span>
+              <span>{{ formatArchiveBytes(entry.archivedBytes) }}</span>
+            </div>
+            <div class="version-card-sub">
+              <span v-if="entry.version.scriptVersion">
+                脚本 {{ entry.version.scriptVersion }}
+              </span>
+              <span v-if="entry.version.dialogueCount !== null">
+                {{ entry.version.dialogueCount.toLocaleString() }} 句对话
+              </span>
+              <span v-if="entry.presentInstallationCount > 0">
+                {{ entry.presentInstallationCount }} 份本机安装
+              </span>
+            </div>
+          </button>
+        </aside>
+
+        <main class="version-detail-pane">
+          <template v-if="selectedSummary">
+            <header class="detail-header">
+              <div>
+                <div class="detail-title-row">
+                  <h2>{{ selectedSummary.version.versionLabel }}</h2>
+                  <span v-if="selectedSummary.version.isActive" class="version-pill active">
+                    当前活跃
+                  </span>
+                  <span
+                    v-if="selectedSummary.version.status === 'archived'"
+                    class="version-pill muted"
+                  >
+                    只读归档
+                  </span>
+                </div>
+                <p class="detail-uuid" :title="`不可变版本 UUID：${selectedSummary.version.id}`">
+                  版本 ID：{{ selectedSummary.version.id.slice(0, 8) }}…
+                  <template v-if="selectedSummary.version.sourceDirectoryName">
+                    · 来源目录名：{{ selectedSummary.version.sourceDirectoryName }}
+                  </template>
+                </p>
+              </div>
+              <div class="detail-actions">
+                <button
+                  v-if="!selectedSummary.version.isActive"
+                  type="button"
+                  class="secondary-action"
+                  :disabled="busy"
+                  @click="setActive(selectedSummary.version.id)"
+                >
+                  <CheckCircle2 :size="15" />设为当前
+                </button>
+                <button
+                  type="button"
+                  class="secondary-action"
+                  :disabled="busy"
+                  @click="openEditDialog(selectedSummary.version)"
+                >
+                  <Pencil :size="15" />编辑
+                </button>
+                <button
+                  type="button"
+                  class="secondary-action"
+                  :disabled="busy"
+                  @click="toggleArchiveStatus(selectedSummary.version)"
+                >
+                  <Archive :size="15" />
+                  {{ selectedSummary.version.status === "archived" ? "恢复正常" : "标为归档" }}
+                </button>
+                <button
+                  type="button"
+                  class="secondary-action danger"
+                  :disabled="busy"
+                  @click="deleteVersion(selectedSummary)"
+                >
+                  <Trash2 :size="15" />删除
+                </button>
+              </div>
+            </header>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <h3>版本素材与采集指标</h3>
+                <button
+                  type="button"
+                  class="secondary-action"
+                  @click="jumpToScreenshots(selectedSummary.version.id)"
+                >
+                  <Images :size="15" />在「截图」页查看本版
+                </button>
+              </div>
+
+              <div class="stats-grid">
+                <div class="stat-box">
+                  <span>已归档 / 总截图</span>
+                  <strong>
+                    {{ selectedSummary.archivedCaptureCount }} / {{ selectedSummary.totalCaptureCount }}
+                  </strong>
+                  <small v-if="selectedSummary.unarchivedCaptureCount > 0" class="warn-text">
+                    尚有 {{ selectedSummary.unarchivedCaptureCount }} 张未完成归档
+                  </small>
+                  <small v-else>全部已安全归档</small>
+                </div>
+                <div class="stat-box">
+                  <span>分类分布</span>
+                  <strong>人物 {{ selectedSummary.personCaptureCount }}</strong>
+                  <small>
+                    游戏截图 {{ selectedSummary.sceneCaptureCount }} · 收藏
+                    {{ selectedSummary.privateCaptureCount }} · 未分类
+                    {{ selectedSummary.unclassifiedCaptureCount }}
+                  </small>
+                </div>
+                <div class="stat-box">
+                  <span>归档记录体积</span>
+                  <strong>{{ formatArchiveBytes(selectedSummary.archivedBytes) }}</strong>
+                  <small>已计入 {{ selectedSummary.archivedBytesKnownCount }} 张归档规格</small>
+                </div>
+                <div class="stat-box">
+                  <span>脚本版本与对话数</span>
+                  <strong>{{ selectedSummary.version.scriptVersion || "未采集" }}</strong>
+                  <small>
+                    对话块：{{
+                      selectedSummary.version.dialogueCount !== null
+                        ? `${selectedSummary.version.dialogueCount.toLocaleString()}（${dialogueSourceLabel(selectedSummary.version.dialogueCountSource)}）`
+                        : "未采集"
+                    }}
+                  </small>
+                </div>
+              </div>
+            </section>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
+                  <h3>关联本机安装目录</h3>
+                  <p class="card-desc">
+                    同一版本可关联多份安装；更换或移除旧版目录前可先做安全预检，绝不改写历史截图归属。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  class="secondary-action"
+                  :disabled="busy"
+                  @click="pickAndBindDirectory(selectedSummary.version.id)"
+                >
+                  <FolderPlus :size="15" />添加并绑定目录
+                </button>
+              </div>
+
+              <div v-if="selectedInstallations.length" class="install-list">
+                <div
+                  v-for="entry in selectedInstallations"
+                  :key="entry.installation.id"
+                  class="install-row"
+                  :class="{ removed: entry.installation.status === 'removed' }"
+                >
+                  <div class="install-main">
+                    <div class="install-title">
+                      <strong>{{ entry.installation.directoryName }}</strong>
+                      <span
+                        class="version-pill"
+                        :class="
+                          entry.installation.status === 'removed'
+                            ? 'muted'
+                            : entry.directoryExists
+                              ? 'ok'
+                              : 'warn'
+                        "
+                      >
+                        {{
+                          entry.installation.status === "removed"
+                            ? "已移除记录"
+                            : entry.directoryExists
+                              ? "目录存在"
+                              : "目录已不存在"
+                        }}
+                      </span>
+                      <span v-if="entry.engineVersion" class="version-pill muted">
+                        SDK {{ entry.engineVersion }}
+                      </span>
+                      <span v-if="entry.bridgeVersion" class="version-pill muted">
+                        Bridge {{ entry.bridgeVersion }}
+                      </span>
+                    </div>
+                    <span class="install-path" :title="entry.installation.installDirectory">
+                      {{ entry.installation.installDirectory }}
+                    </span>
+                  </div>
+                  <div v-if="entry.installation.status === 'present'" class="install-actions">
+                    <button
+                      v-if="entry.directoryExists"
+                      type="button"
+                      class="secondary-action"
+                      @click="revealDirectory(entry.installation.installDirectory)"
+                    >
+                      打开目录
+                    </button>
+                    <button
+                      type="button"
+                      class="secondary-action"
+                      :disabled="busy"
+                      @click="bindExistingInstallation(entry, null)"
+                    >
+                      <Link2Off :size="14" />解绑
+                    </button>
+                    <button
+                      type="button"
+                      class="secondary-action danger"
+                      :disabled="busy"
+                      @click="openRemovalPreflight(entry)"
+                    >
+                      <ShieldAlert :size="14" />删包预检 / 移除
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <p v-else class="empty-inline">
+                本版本暂未绑定本机安装目录（已移除旧包的纯历史版本可保持为空）。
+              </p>
+
+              <div v-if="unboundPresentInstallations.length" class="unbound-block">
+                <h4>项目内尚未绑定版本的安装目录</h4>
+                <div class="install-list">
+                  <div
+                    v-for="entry in unboundPresentInstallations"
+                    :key="entry.installation.id"
+                    class="install-row"
+                  >
+                    <div class="install-main">
+                      <div class="install-title">
+                        <strong>{{ entry.installation.directoryName }}</strong>
+                        <span v-if="entry.engineVersion" class="version-pill muted">
+                          SDK {{ entry.engineVersion }}
+                        </span>
+                      </div>
+                      <span class="install-path">{{ entry.installation.installDirectory }}</span>
+                    </div>
+                    <div class="install-actions">
+                      <button
+                        type="button"
+                        class="secondary-action"
+                        :disabled="busy"
+                        @click="bindExistingInstallation(entry, selectedSummary.version.id)"
+                      >
+                        <Link2 :size="14" />绑定到此版本
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div class="roadmap-note">
+              <Sparkles :size="15" />
+              <span>
+                后续切片将在此页直接补齐：版本 Markdown 随记（S1-2）、进程树游玩时长与挂机扣减（S1-3）、以及外部连接器脱敏推送（S2）。
+              </span>
+            </div>
+          </template>
+
+          <template v-else>
+            <header class="detail-header">
+              <div>
+                <h2>未归属版本与项目安装总览</h2>
+                <p class="detail-uuid">
+                  升级前的历史截图或共享截图目录中无法自动判定的图片统一归在这里，可在「截图」页按需补绑版本。
+                </p>
+              </div>
+              <div class="detail-actions">
+                <button
+                  type="button"
+                  class="secondary-action"
+                  @click="jumpToScreenshots('unassigned')"
+                >
+                  <Images :size="15" />查看未归属截图（{{ overview.unassignedCaptureCount }}）
+                </button>
+              </div>
+            </header>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
+                  <h3>全部本机安装记录（{{ overview.installations.length }}）</h3>
+                  <p class="card-desc">
+                    Ren'Py 插件安装会自动同步到这里；你也可以手动登记其他引擎的游戏目录。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  class="secondary-action"
+                  :disabled="busy"
+                  @click="pickAndBindDirectory(null)"
+                >
+                  <FolderPlus :size="15" />登记安装目录
+                </button>
+              </div>
+
+              <div v-if="overview.installations.length" class="install-list">
+                <div
+                  v-for="entry in overview.installations"
+                  :key="entry.installation.id"
+                  class="install-row"
+                  :class="{ removed: entry.installation.status === 'removed' }"
+                >
+                  <div class="install-main">
+                    <div class="install-title">
+                      <strong>{{ entry.installation.directoryName }}</strong>
+                      <span
+                        class="version-pill"
+                        :class="
+                          entry.installation.status === 'removed'
+                            ? 'muted'
+                            : entry.directoryExists
+                              ? 'ok'
+                              : 'warn'
+                        "
+                      >
+                        {{
+                          entry.installation.status === "removed"
+                            ? "已移除"
+                            : entry.directoryExists
+                              ? "目录存在"
+                              : "目录已不存在"
+                        }}
+                      </span>
+                      <span v-if="entry.versionLabel" class="version-pill active">
+                        {{ entry.versionLabel }}
+                      </span>
+                      <span v-else class="version-pill muted">未绑版本</span>
+                    </div>
+                    <span class="install-path">{{ entry.installation.installDirectory }}</span>
+                  </div>
+                  <div v-if="entry.installation.status === 'present'" class="install-actions">
+                    <select
+                      class="bind-select"
+                      :value="entry.installation.projectVersionId ?? ''"
+                      :disabled="busy"
+                      aria-label="绑定安装目录到版本"
+                      @change="
+                        bindExistingInstallation(
+                          entry,
+                          ($event.target as HTMLSelectElement).value || null,
+                        )
+                      "
+                    >
+                      <option value="">未绑定版本</option>
+                      <option
+                        v-for="ver in overview.versions"
+                        :key="ver.version.id"
+                        :value="ver.version.id"
+                      >
+                        {{ ver.version.versionLabel }}
+                      </option>
+                    </select>
+                    <button
+                      type="button"
+                      class="secondary-action danger"
+                      :disabled="busy"
+                      @click="openRemovalPreflight(entry)"
+                    >
+                      <ShieldAlert :size="14" />删包预检 / 移除
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <p v-else class="empty-inline">
+                该项目暂无已登记的安装目录。
+              </p>
+            </section>
+          </template>
+        </main>
+      </div>
+    </template>
+
+    <VersionEditDialog
+      v-model:open="editDialogOpen"
+      :project-id="projectId"
+      :version="editTarget"
+      @saved="onVersionSaved"
+    />
+
+    <InstallationRemovalDialog
+      v-model:open="removalDialogOpen"
+      :project-id="projectId"
+      :target="removalTarget"
+      @removed="onInstallationRemoved"
+    />
+  </section>
+</template>
+
+<style scoped>
+.versions-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  height: 100%;
+  padding: 20px 24px 24px;
+  overflow: hidden;
+}
+
+.versions-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.versions-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 24px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--muted-foreground);
+}
+
+.versions-empty-card h3 {
+  margin: 0;
+  color: var(--foreground);
+}
+
+.versions-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.metric-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: var(--card-shadow);
+}
+
+.metric-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.metric-value {
+  font-size: 22px;
+  line-height: 1.2;
+  font-weight: 700;
+  color: var(--foreground);
+}
+
+.metric-sub {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.versions-workspace {
+  display: grid;
+  grid-template-columns: 310px minmax(0, 1fr);
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+}
+
+.versions-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.version-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border);
+  background: var(--card);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--motion-fast), background var(--motion-fast);
+}
+
+.version-card:hover {
+  border-color: color-mix(in srgb, var(--primary) 50%, var(--border));
+}
+
+.version-card.selected {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 9%, var(--card));
+}
+
+.unassigned-card {
+  border-style: dashed;
+}
+
+.version-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.version-name {
+  font-size: 14px;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version-badges {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.version-card-meta,
+.version-card-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  flex-wrap: wrap;
+}
+
+.version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.version-pill.active {
+  background: color-mix(in srgb, var(--primary) 18%, transparent);
+  color: var(--primary);
+}
+
+.version-pill.ok {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok);
+}
+
+.version-pill.warn {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+
+.version-pill.muted {
+  background: var(--muted);
+  color: var(--muted-foreground);
+}
+
+.rail-empty {
+  padding: 16px;
+  border-radius: var(--radius-panel);
+  border: 1px dashed var(--border);
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+
+.version-detail-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px 18px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.detail-title-row h2,
+.detail-header h2 {
+  margin: 0;
+  font-size: 19px;
+  color: var(--foreground);
+}
+
+.detail-uuid {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+
+.detail-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.detail-card-head h3 {
+  margin: 0;
+  font-size: 15px;
+  color: var(--foreground);
+}
+
+.card-desc {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.stat-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--background);
+}
+
+.stat-box span {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.stat-box strong {
+  font-size: 17px;
+  color: var(--foreground);
+}
+
+.stat-box small {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.warn-text {
+  color: var(--warn) !important;
+}
+
+.install-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.install-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 13px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--background);
+}
+
+.install-row.removed {
+  opacity: 0.72;
+}
+
+.install-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.install-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.install-path {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  word-break: break-all;
+}
+
+.install-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bind-select {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--input);
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12px;
+}
+
+.unbound-block {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.unbound-block h4 {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+
+.empty-inline {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+
+.roadmap-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 11px 14px;
+  border-radius: var(--radius-control);
+  border: 1px dashed var(--border);
+  background: color-mix(in srgb, var(--muted) 65%, transparent);
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.secondary-action.danger:hover:not(:disabled) {
+  border-color: var(--destructive);
+  color: var(--destructive);
+}
+
+@media (max-width: 980px) {
+  .versions-summary-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .versions-workspace {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

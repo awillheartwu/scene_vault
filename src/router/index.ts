@@ -14,6 +14,11 @@ export const router = createRouter({
       meta: { immersive: true },
     },
     {
+      path: "/versions",
+      component: () => import("@/pages/Versions.vue"),
+      meta: { immersive: true },
+    },
+    {
       path: "/history",
       component: () => import("@/pages/History.vue"),
       meta: { immersive: true },

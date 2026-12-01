@@ -1,0 +1,242 @@
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+
+async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await tauriInvoke<T>(command, args);
+  } catch (error) {
+    void tauriInvoke("record_client_event", {
+      input: {
+        level: "error",
+        module: "ipc",
+        event: "command_failed",
+        message: `${command} failed: ${error instanceof Error ? error.message : String(error)}`,
+        operationId: command,
+        outcome: "failed",
+        errorCode: "tauri_invoke_error",
+      },
+    }).catch(() => undefined);
+    throw error;
+  }
+}
+
+export type VersionLabelSource = "manual" | "directory" | "script_version";
+export type DialogueCountSource = "bridge" | "static_estimate" | "manual";
+export type ProjectVersionStatus = "active" | "archived";
+export type InstallationStatus = "present" | "removed";
+
+export interface ProjectVersion {
+  id: string;
+  projectId: string;
+  versionLabel: string;
+  normalizedKey: string;
+  labelSource: VersionLabelSource;
+  scriptVersion: string | null;
+  dialogueCount: number | null;
+  dialogueCountSource: DialogueCountSource | null;
+  sourceDirectoryName: string | null;
+  status: ProjectVersionStatus;
+  isActive: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectVersionSummary {
+  version: ProjectVersion;
+  totalCaptureCount: number;
+  archivedCaptureCount: number;
+  personCaptureCount: number;
+  sceneCaptureCount: number;
+  privateCaptureCount: number;
+  unclassifiedCaptureCount: number;
+  unarchivedCaptureCount: number;
+  archivedBytes: number;
+  archivedBytesKnownCount: number;
+  installationCount: number;
+  presentInstallationCount: number;
+}
+
+export interface ProjectVersionInstallation {
+  id: string;
+  projectId: string;
+  projectVersionId: string | null;
+  installDirectory: string;
+  directoryName: string;
+  engineIntegrationId: string | null;
+  status: InstallationStatus;
+  removedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectVersionInstallationView {
+  installation: ProjectVersionInstallation;
+  directoryExists: boolean;
+  engine: string | null;
+  engineVersion: string | null;
+  bridgeVersion: string | null;
+  versionLabel: string | null;
+}
+
+export interface ProjectVersionOverview {
+  projectId: string;
+  activeVersionId: string | null;
+  totalVersionCount: number;
+  totalArchivedCaptureCount: number;
+  totalArchivedBytes: number;
+  unassignedCaptureCount: number;
+  unassignedArchivedCaptureCount: number;
+  unassignedArchivedBytes: number;
+  versions: ProjectVersionSummary[];
+  installations: ProjectVersionInstallationView[];
+}
+
+export interface BlockingCaptureSummary {
+  id: string;
+  sourcePath: string;
+  status: string;
+  classification: string;
+  destinationFileState: string;
+}
+
+export interface InstallationRemovalPreflight {
+  installationId: string;
+  installDirectory: string;
+  canRemoveSafely: boolean;
+  archiveDestinationNested: boolean;
+  blockingReasons: string[];
+  warnings: string[];
+  unregisteredScreenshotCount: number;
+  unregisteredScreenshotSamples: string[];
+  unarchivedCaptureItems: BlockingCaptureSummary[];
+  inProgressCaptureItems: BlockingCaptureSummary[];
+  archivedCaptureCount: number;
+}
+
+export interface RemoveInstallationResult {
+  installation: ProjectVersionInstallation;
+  bridgeUninstalled: boolean;
+  removedBridgeFiles: string[];
+  keptBridgeFiles: string[];
+}
+
+export interface CreateProjectVersionInput {
+  projectId: string;
+  versionLabel: string;
+  labelSource?: VersionLabelSource;
+  scriptVersion?: string | null;
+  dialogueCount?: number | null;
+  dialogueCountSource?: DialogueCountSource | null;
+  sourceDirectoryName?: string | null;
+  sortOrder?: number;
+  setActive?: boolean;
+}
+
+export interface UpdateProjectVersionInput {
+  projectId: string;
+  versionId: string;
+  versionLabel?: string;
+  scriptVersion?: string | null;
+  dialogueCount?: number | null;
+  dialogueCountSource?: DialogueCountSource | null;
+  sourceDirectoryName?: string | null;
+  status?: ProjectVersionStatus;
+  sortOrder?: number;
+}
+
+export interface BindVersionInstallationInput {
+  projectId: string;
+  projectVersionId: string | null;
+  engineIntegrationId?: string | null;
+  installDirectory?: string | null;
+}
+
+export interface RemoveInstallationInput {
+  projectId: string;
+  installationId: string;
+  force?: boolean;
+  uninstallBridge?: boolean;
+}
+
+export const versionApi = {
+  getOverview: (projectId: string) =>
+    invoke<ProjectVersionOverview>("get_project_version_overview", {
+      input: { projectId },
+    }),
+
+  createVersion: (input: CreateProjectVersionInput) =>
+    invoke<ProjectVersion>("create_project_version", { input }),
+
+  updateVersion: (input: UpdateProjectVersionInput) =>
+    invoke<ProjectVersion>("update_project_version", { input }),
+
+  setActiveVersion: (projectId: string, versionId: string | null) =>
+    invoke<void>("set_active_project_version", {
+      input: { projectId, versionId },
+    }),
+
+  deleteVersion: (projectId: string, versionId: string) =>
+    invoke<void>("delete_project_version", {
+      input: { projectId, versionId },
+    }),
+
+  bindInstallation: (input: BindVersionInstallationInput) =>
+    invoke<ProjectVersionInstallation>("bind_project_version_installation", {
+      input: {
+        projectId: input.projectId,
+        projectVersionId: input.projectVersionId,
+        engineIntegrationId: input.engineIntegrationId ?? null,
+        installDirectory: input.installDirectory ?? null,
+      },
+    }),
+
+  preflightRemoveInstallation: (projectId: string, installationId: string) =>
+    invoke<InstallationRemovalPreflight>("preflight_remove_project_version_installation", {
+      input: { projectId, installationId },
+    }),
+
+  removeInstallation: (input: RemoveInstallationInput) =>
+    invoke<RemoveInstallationResult>("remove_project_version_installation", {
+      input: {
+        projectId: input.projectId,
+        installationId: input.installationId,
+        force: input.force ?? false,
+        uninstallBridge: input.uninstallBridge ?? false,
+      },
+    }),
+
+  assignCapturesVersion: (
+    projectId: string,
+    projectVersionId: string | null,
+    captureItemIds: string[],
+  ) =>
+    invoke<number>("assign_captures_version", {
+      input: { projectId, projectVersionId, captureItemIds },
+    }),
+};
+
+export function formatArchiveBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  const precision = index === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(precision)} ${units[index]}`;
+}
+
+export function dialogueSourceLabel(source: DialogueCountSource | null): string {
+  switch (source) {
+    case "bridge":
+      return "Bridge 实测";
+    case "static_estimate":
+      return "静态估算";
+    case "manual":
+      return "手动填写";
+    default:
+      return "未知";
+  }
+}
