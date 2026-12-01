@@ -71,10 +71,11 @@ pub async fn list_project_games(
 
 #[tauri::command]
 pub async fn launch_project_game(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: LaunchProjectGameInput,
 ) -> Result<ProjectGameLaunchOption, AppError> {
-    game_launch_service::launch(&state.pool, input).await
+    game_launch_service::launch(&state.pool, Some(&app), input).await
 }
 
 #[tauri::command]

@@ -9,7 +9,9 @@ use crate::{
     models::{engine::UninstallEngineBridgeInput, version::*},
 };
 
-use super::{capture_service, renpy_bridge_service, version_label};
+use super::{
+    capture_service, install_metrics_service, log_service, renpy_bridge_service, version_label,
+};
 
 async fn require_project(
     connection: &mut SqliteConnection,
@@ -326,8 +328,9 @@ pub async fn bind_installation(
         input.engine_integration_id.as_deref(),
     )
     .await?;
-    let row = sqlx::query_as("UPDATE project_version_installations SET project_version_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *")
+    let row: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET project_version_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *")
         .bind(input.project_version_id).bind(row.id).fetch_one(&mut *transaction).await?;
+    install_metrics_service::backfill_version(&mut transaction, &row).await?;
     transaction.commit().await?;
     Ok(row)
 }
@@ -428,13 +431,30 @@ struct CaptureTotals {
     bytes_known: i64,
 }
 
+#[derive(Default, sqlx::FromRow)]
+struct PlayTotals {
+    project_version_id: Option<String>,
+    count: i64,
+    raw: i64,
+    idle: i64,
+    effective: i64,
+}
+
 pub async fn get_overview(
     pool: &SqlitePool,
     project_id: &str,
 ) -> Result<ProjectVersionOverview, AppError> {
+    // Upgrade existing bridge integrations before attempting metrics ingestion.
+    // Commit the short synchronization transaction so ingest can see its rows.
+    let mut sync = pool.begin().await?;
+    require_project(&mut sync, project_id).await?;
+    sync_integrations(&mut sync, project_id).await?;
+    sync.commit().await?;
+    if let Err(error) = install_metrics_service::ingest_project_metrics(pool, project_id).await {
+        log_service::warn("version.metrics", error.to_string());
+    }
     let mut transaction = pool.begin().await?;
     require_project(&mut transaction, project_id).await?;
-    sync_integrations(&mut transaction, project_id).await?;
     let versions: Vec<ProjectVersion> = sqlx::query_as(
         "SELECT * FROM project_versions WHERE project_id = ? ORDER BY sort_order, created_at, id",
     )
@@ -472,6 +492,10 @@ pub async fn get_overview(
     .bind(project_id)
     .fetch_all(&mut *transaction)
     .await?;
+    let play_totals: Vec<PlayTotals> = sqlx::query_as("SELECT project_version_id, COUNT(*) AS count, SUM(raw_duration_seconds) AS raw, SUM(idle_deduction_seconds) AS idle, SUM(effective_duration_seconds) AS effective FROM play_sessions WHERE project_id = ? GROUP BY project_version_id")
+        .bind(project_id).fetch_all(&mut *transaction).await?;
+    let running: Vec<(String, Option<String>)> = sqlx::query_as("SELECT id, project_version_id FROM play_sessions WHERE project_id = ? AND status = 'running' ORDER BY started_at DESC, created_at DESC, id")
+        .bind(project_id).fetch_all(&mut *transaction).await?;
     let integration_details: Vec<(String, String, Option<String>, String)> = sqlx::query_as("SELECT id, engine, engine_version, bridge_version FROM project_engine_integrations WHERE project_id = ?")
         .bind(project_id).fetch_all(&mut *transaction).await?;
     transaction.commit().await?;
@@ -493,6 +517,10 @@ pub async fn get_overview(
             .iter()
             .find(|row| Some(&row.0) == installation.engine_integration_id.as_ref());
         views.push(ProjectVersionInstallationView {
+            detected_script_version: installation.detected_script_version.clone(),
+            detected_dialogue_count: installation.detected_dialogue_count,
+            detected_dialogue_source: installation.detected_dialogue_source.clone(),
+            metrics_detected_at: installation.metrics_detected_at.clone(),
             directory_exists: tokio::fs::metadata(&installation.install_directory)
                 .await
                 .is_ok_and(|metadata| metadata.is_dir()),
@@ -506,6 +534,11 @@ pub async fn get_overview(
             installation: installation.clone(),
         });
     }
+    let empty_play = PlayTotals::default();
+    let unassigned_play = play_totals
+        .iter()
+        .find(|row| row.project_version_id.is_none())
+        .unwrap_or(&empty_play);
     let summaries = versions
         .into_iter()
         .map(|version| {
@@ -517,7 +550,19 @@ pub async fn get_overview(
                 .iter()
                 .filter(|row| row.project_version_id.as_ref() == Some(&version.id))
                 .collect();
+            let play = play_totals
+                .iter()
+                .find(|row| row.project_version_id.as_ref() == Some(&version.id))
+                .unwrap_or(&empty_play);
             ProjectVersionSummary {
+                play_session_count: play.count,
+                total_raw_play_seconds: play.raw,
+                total_idle_deduction_seconds: play.idle,
+                total_effective_play_seconds: play.effective,
+                active_play_session_id: running
+                    .iter()
+                    .find(|row| row.1.as_ref() == Some(&version.id))
+                    .map(|row| row.0.clone()),
                 total_capture_count: total.total,
                 archived_capture_count: total.archived,
                 person_capture_count: total.person,
@@ -537,6 +582,12 @@ pub async fn get_overview(
         })
         .collect();
     Ok(ProjectVersionOverview {
+        total_raw_play_seconds: play_totals.iter().map(|row| row.raw).sum(),
+        total_idle_deduction_seconds: play_totals.iter().map(|row| row.idle).sum(),
+        total_effective_play_seconds: play_totals.iter().map(|row| row.effective).sum(),
+        unassigned_play_session_count: unassigned_play.count,
+        unassigned_effective_play_seconds: unassigned_play.effective,
+        active_play_session_id: running.first().map(|row| row.0.clone()),
         project_id: project_id.to_owned(),
         active_version_id,
         total_version_count,

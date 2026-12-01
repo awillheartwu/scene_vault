@@ -24,7 +24,7 @@ init -1000 python:
     except ImportError:
         import __builtin__ as _sv_builtins
 
-    SCENEVAULT_BRIDGE_VERSION = "1.1.13"
+    SCENEVAULT_BRIDGE_VERSION = "1.1.14"
     SCENEVAULT_BRIDGE_SCHEMA = 1
 
     def _sv_text(value):
@@ -66,6 +66,10 @@ init -1000 python:
             self.config = self._load_config()
             if self.config is None:
                 return
+            try:
+                self._write_install_metrics()
+            except Exception:
+                self.log_exception("write_install_metrics")
             try:
                 self._wrap_screenshot_callback()
             except Exception:
@@ -645,6 +649,48 @@ init -1000 python:
                 if text:
                     return text
             return None
+
+        def _script_version(self):
+            value = _sv_text(_sv_builtins.getattr(renpy.config, "version", None))
+            if value:
+                value = value.strip()
+            return value or None
+
+        def _dialogue_count(self):
+            counter = _sv_builtins.getattr(renpy, "count_dialogue_blocks", None)
+            if not _sv_builtins.callable(counter):
+                return None
+            try:
+                value = _sv_builtins.int(counter())
+                return value if value >= 0 else None
+            except Exception:
+                return None
+
+        def _write_install_metrics(self):
+            directory = self.config.get("metadataDirectory")
+            if not directory:
+                return
+            payload = {
+                "schemaVersion": 1,
+                "bridgeVersion": SCENEVAULT_BRIDGE_VERSION,
+                "projectId": self.config.get("projectId"),
+                "integrationId": self.config.get("integrationId"),
+                "capturedAt": _sv_time.strftime("%Y-%m-%dT%H:%M:%SZ", _sv_time.gmtime()),
+            }
+            for key, value in (("engineVersion", self._engine_version()),
+                               ("scriptVersion", self._script_version()),
+                               ("dialogueCount", self._dialogue_count())):
+                if value is not None:
+                    payload[key] = value
+            self._ensure_directory(directory)
+            target = _sv_os.path.join(directory, "install-metrics.scenevault.json")
+            temporary = target + ".tmp"
+            handle = _sv_io.open(temporary, "w", encoding="utf-8")
+            try:
+                handle.write(_sv_json.dumps(payload, ensure_ascii=False, indent=2))
+            finally:
+                handle.close()
+            _sv_replace(temporary, target)
 
         def scene_tags(self):
             tags = None

@@ -53,3 +53,6 @@ pub mod capture_roi_service;
 
 pub mod project_version_service;
 pub mod version_label;
+
+pub mod install_metrics_service;
+pub mod play_session_service;

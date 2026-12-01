@@ -34,11 +34,20 @@ pub struct ProjectVersionSummary {
     pub archived_bytes_known_count: i64,
     pub installation_count: i64,
     pub present_installation_count: i64,
+    pub play_session_count: i64,
+    pub total_raw_play_seconds: i64,
+    pub total_idle_deduction_seconds: i64,
+    pub total_effective_play_seconds: i64,
+    pub active_play_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectVersionInstallation {
+    pub detected_script_version: Option<String>,
+    pub detected_dialogue_count: Option<i64>,
+    pub detected_dialogue_source: Option<String>,
+    pub metrics_detected_at: Option<String>,
     pub id: String,
     pub project_id: String,
     pub project_version_id: Option<String>,
@@ -54,6 +63,10 @@ pub struct ProjectVersionInstallation {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectVersionInstallationView {
+    pub detected_script_version: Option<String>,
+    pub detected_dialogue_count: Option<i64>,
+    pub detected_dialogue_source: Option<String>,
+    pub metrics_detected_at: Option<String>,
     pub installation: ProjectVersionInstallation,
     pub directory_exists: bool,
     pub engine: Option<String>,
@@ -65,6 +78,12 @@ pub struct ProjectVersionInstallationView {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectVersionOverview {
+    pub total_raw_play_seconds: i64,
+    pub total_idle_deduction_seconds: i64,
+    pub total_effective_play_seconds: i64,
+    pub unassigned_play_session_count: i64,
+    pub unassigned_effective_play_seconds: i64,
+    pub active_play_session_id: Option<String>,
     pub project_id: String,
     pub active_version_id: Option<String>,
     pub total_version_count: i64,
@@ -228,4 +247,26 @@ pub struct VersionLabelSuggestion {
     pub conflict: bool,
     pub directory_candidate: Option<String>,
     pub script_candidate: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanInstallationMetricsInput {
+    pub project_id: String,
+    pub installation_id: String,
+    #[serde(default)]
+    pub force_static: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallationMetricsResult {
+    pub installation_id: String,
+    pub project_version_id: Option<String>,
+    pub script_version: Option<String>,
+    pub dialogue_count: Option<i64>,
+    pub dialogue_count_source: Option<String>,
+    pub rpa_archive_present: bool,
+    pub scanned_rpy_files: u32,
+    pub message: Option<String>,
 }

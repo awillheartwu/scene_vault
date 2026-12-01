@@ -23,6 +23,11 @@ pub fn register_external_game(child: &std::process::Child) {
     platform::register_external_game(child);
 }
 
+#[cfg(windows)]
+pub fn register_external_game_raw(pid: u32, handle: *mut std::ffi::c_void) {
+    platform::register_external_game_raw(pid, handle);
+}
+
 pub fn sample() -> ProcessResourceStatus {
     platform::sample()
 }
@@ -139,15 +144,18 @@ mod platform {
     static EXTERNAL_GAME_PIDS: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
 
     pub fn register_external_game(child: &std::process::Child) {
-        // Use the original Child handle: reopening by PID could identify a
-        // replacement process after a very short-lived launcher has exited.
-        let Some(creation) = creation_ticks_from_handle(child.as_raw_handle()) else {
+        register_external_game_raw(child.id(), child.as_raw_handle());
+    }
+
+    pub fn register_external_game_raw(pid: u32, handle: *mut std::ffi::c_void) {
+        // Borrow the original handle to freeze identity before a launcher exits.
+        let Some(creation) = creation_ticks_from_handle(handle) else {
             return;
         };
         let map = EXTERNAL_GAME_PIDS.get_or_init(|| Mutex::new(HashMap::new()));
         map.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(child.id(), creation);
+            .insert(pid, creation);
     }
 
     fn external_game_snapshot() -> HashMap<u32, u64> {

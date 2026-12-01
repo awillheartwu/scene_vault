@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use sqlx::SqlitePool;
 
@@ -68,6 +67,7 @@ pub async fn launch_options(
 /// launch only proceeds when exactly one candidate exists.
 pub async fn launch(
     pool: &SqlitePool,
+    app: Option<&tauri::AppHandle>,
     input: LaunchProjectGameInput,
 ) -> Result<ProjectGameLaunchOption, AppError> {
     let project_id = input.project_id.trim();
@@ -142,17 +142,42 @@ pub async fn launch(
     };
     let executable = PathBuf::from(&selected.executable);
     let engine_root = PathBuf::from(&selected.engine_root);
-    let child = Command::new(&executable)
-        .current_dir(&engine_root)
-        .spawn()
-        .map_err(|error| AppError::Validation(format!("启动游戏失败：{error}")))?;
-    super::process_resource_service::register_external_game(&child);
+    let mut installation: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, project_version_id FROM project_version_installations WHERE project_id = ? AND engine_integration_id = ? ORDER BY (status = 'present') DESC, created_at DESC LIMIT 1",
+    ).bind(project_id).bind(&selected.integration_id).fetch_optional(pool).await?;
+    if installation.is_none() {
+        let mut transaction = pool.begin().await?;
+        let row = super::project_version_service::ensure_bridge_installation(
+            &mut transaction,
+            project_id,
+            &selected.integration_id,
+            &selected.engine_root,
+        )
+        .await?;
+        transaction.commit().await?;
+        installation = Some((row.id, row.project_version_id));
+    }
+    let explicit = input
+        .project_version_id
+        .as_deref()
+        .or_else(|| installation.as_ref().and_then(|row| row.1.as_deref()));
+    let version_id =
+        super::project_version_service::session_version(pool, project_id, explicit).await?;
+    let session = super::play_session_service::spawn_and_track(
+        pool,
+        app,
+        project_id,
+        version_id.as_deref(),
+        installation.as_ref().map(|row| row.0.as_str()),
+        &executable,
+        &engine_root,
+    )
+    .await?;
     log_service::info(
         "engine.launch",
         format!(
-            "launched {} (pid={}) for project {project_id}",
-            selected.executable,
-            child.id()
+            "launched game pid={:?} for project {project_id}",
+            session.root_pid
         ),
     );
     Ok(selected)

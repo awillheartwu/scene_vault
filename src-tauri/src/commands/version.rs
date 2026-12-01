@@ -87,3 +87,12 @@ pub fn suggest_project_version_label(input: SuggestVersionLabelInput) -> Version
         input.script_version.as_deref(),
     )
 }
+
+#[tauri::command]
+pub async fn scan_installation_static_metrics(
+    state: State<'_, AppState>,
+    input: ScanInstallationMetricsInput,
+) -> Result<InstallationMetricsResult, AppError> {
+    crate::services::install_metrics_service::scan_installation_static_metrics(&state.pool, input)
+        .await
+}

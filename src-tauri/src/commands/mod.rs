@@ -15,3 +15,5 @@ pub mod window;
 pub mod capture_edit;
 
 pub mod version;
+
+pub mod play_session;

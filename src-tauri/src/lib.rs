@@ -295,6 +295,11 @@ pub fn run() {
                     format!("could not release interrupted reset claims: {error}"),
                 );
             }
+            if let Err(error) = tauri::async_runtime::block_on(
+                services::play_session_service::recover_interrupted(&pool),
+            ) {
+                services::log_service::error("play_session.recovery", error.to_string());
+            }
             {
                 let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
                 services::log_service::debug(
@@ -377,6 +382,13 @@ pub fn run() {
             commands::version::preflight_remove_project_version_installation,
             commands::version::remove_project_version_installation,
             commands::version::assign_captures_version,
+            commands::version::scan_installation_static_metrics,
+            commands::play_session::list_play_sessions,
+            commands::play_session::update_play_session_idle,
+            commands::play_session::create_manual_play_session,
+            commands::play_session::assign_play_session_version,
+            commands::play_session::stop_play_session_tracking,
+            commands::play_session::delete_play_session,
             commands::data_maintenance::get_database_startup_status,
             commands::data_maintenance::preflight_database,
             commands::data_maintenance::create_database_backup,

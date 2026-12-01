@@ -19,3 +19,5 @@ pub mod vision;
 pub mod capture_reset;
 
 pub mod version;
+
+pub mod play_session;

@@ -1,0 +1,314 @@
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use sqlx::SqlitePool;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::{error::AppError, models::play_session::*};
+
+use super::{install_metrics_service, log_service, project_version_service};
+
+#[path = "play_session_process.rs"]
+mod process;
+
+static TRACKERS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
+
+fn trackers() -> &'static Mutex<HashMap<String, watch::Sender<bool>>> {
+    TRACKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn timestamp(now: DateTime<Utc>) -> String {
+    now.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn emit(app: Option<&AppHandle>, session: &PlaySession) {
+    if let Some(app) = app {
+        if let Err(error) = app.emit(
+            "play-sessions:updated",
+            PlaySessionUpdatedEvent {
+                project_id: session.project_id.clone(),
+                project_version_id: session.project_version_id.clone(),
+                session_id: session.id.clone(),
+                status: session.status.clone(),
+            },
+        ) {
+            log_service::warn("play_session.event", error.to_string());
+        }
+    }
+}
+
+async fn get(pool: &SqlitePool, project_id: &str, id: &str) -> Result<PlaySession, AppError> {
+    sqlx::query_as("SELECT * FROM play_sessions WHERE project_id = ? AND id = ?")
+        .bind(project_id)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("游玩会话不属于当前项目或已删除".into()))
+}
+
+pub async fn recover_interrupted(pool: &SqlitePool) -> Result<u64, AppError> {
+    Ok(sqlx::query("UPDATE play_sessions SET status = 'recovered', ended_at = checkpoint_at, effective_duration_seconds = MAX(0, raw_duration_seconds - idle_deduction_seconds), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE status = 'running'")
+        .execute(pool).await?.rows_affected())
+}
+
+pub async fn list_sessions(
+    pool: &SqlitePool,
+    input: ListPlaySessionsInput,
+) -> Result<Vec<PlaySession>, AppError> {
+    Ok(sqlx::query_as("SELECT * FROM play_sessions WHERE project_id = ? AND (? = 0 OR project_version_id IS NULL) AND (? IS NULL OR project_version_id = ?) ORDER BY started_at DESC, created_at DESC LIMIT ?")
+        .bind(input.project_id).bind(input.unassigned_only).bind(&input.project_version_id).bind(&input.project_version_id)
+        .bind(input.limit.unwrap_or(200).clamp(1, 500)).fetch_all(pool).await?)
+}
+
+pub async fn update_idle(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    input: UpdatePlaySessionIdleInput,
+) -> Result<PlaySession, AppError> {
+    get(pool, &input.project_id, &input.session_id).await?;
+    // Validate and update in one statement: checkpoints can advance concurrently.
+    let row: PlaySession = sqlx::query_as("UPDATE play_sessions SET idle_deduction_seconds = ?, effective_duration_seconds = raw_duration_seconds - ?, note = CASE WHEN ? THEN ? ELSE note END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? AND ? BETWEEN 0 AND raw_duration_seconds RETURNING *")
+        .bind(input.idle_deduction_seconds).bind(input.idle_deduction_seconds).bind(input.note.is_some()).bind(input.note.flatten())
+        .bind(input.project_id).bind(input.session_id).bind(input.idle_deduction_seconds)
+        .fetch_optional(pool).await?.ok_or_else(|| AppError::Validation("挂机扣减秒数必须在 0 与原始游玩秒数之间".into()))?;
+    emit(app, &row);
+    Ok(row)
+}
+
+pub async fn create_manual(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    input: CreateManualPlaySessionInput,
+) -> Result<PlaySession, AppError> {
+    if !(1..=86_400 * 365).contains(&input.duration_seconds) {
+        return Err(AppError::Validation(
+            "游玩时长必须大于 0 且不超过一年".into(),
+        ));
+    }
+    if !(0..=input.duration_seconds).contains(&input.idle_deduction_seconds) {
+        return Err(AppError::Validation(
+            "挂机扣减秒数必须在 0 与原始游玩秒数之间".into(),
+        ));
+    }
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?)")
+        .bind(&input.project_id)
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Err(AppError::NotFound("project".into()));
+    }
+    if let Some(id) = input.project_version_id.as_deref() {
+        project_version_service::session_version(pool, &input.project_id, Some(id)).await?;
+    }
+    let duration = chrono::Duration::seconds(input.duration_seconds);
+    let started = match input.started_at {
+        Some(value) => DateTime::parse_from_rfc3339(value.trim())
+            .map_err(|_| AppError::Validation("开始时间必须是有效的 RFC 3339 时间".into()))?
+            .with_timezone(&Utc),
+        None => Utc::now() - duration,
+    };
+    let ended = started
+        .checked_add_signed(duration)
+        .ok_or_else(|| AppError::Validation("游玩时间超出有效范围".into()))?;
+    let row = sqlx::query_as("INSERT INTO play_sessions (id, project_id, project_version_id, started_at, ended_at, checkpoint_at, raw_duration_seconds, idle_deduction_seconds, effective_duration_seconds, source, tracking_mode, status, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', 'completed', ?) RETURNING *")
+        .bind(Uuid::new_v4().to_string()).bind(input.project_id).bind(input.project_version_id)
+        .bind(timestamp(started)).bind(timestamp(ended)).bind(timestamp(ended))
+        .bind(input.duration_seconds).bind(input.idle_deduction_seconds).bind(input.duration_seconds - input.idle_deduction_seconds)
+        .bind(input.note).fetch_one(pool).await?;
+    emit(app, &row);
+    Ok(row)
+}
+
+pub async fn assign_version(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    input: AssignPlaySessionVersionInput,
+) -> Result<PlaySession, AppError> {
+    if let Some(id) = input.project_version_id.as_deref() {
+        project_version_service::session_version(pool, &input.project_id, Some(id)).await?;
+    }
+    let row = sqlx::query_as("UPDATE play_sessions SET project_version_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *")
+        .bind(input.project_version_id).bind(&input.project_id).bind(&input.session_id)
+        .fetch_optional(pool).await?.ok_or_else(|| AppError::NotFound("游玩会话".into()))?;
+    emit(app, &row);
+    Ok(row)
+}
+
+async fn checkpoint(
+    pool: &SqlitePool,
+    id: &str,
+    raw: i64,
+    completed: bool,
+) -> Result<Option<PlaySession>, AppError> {
+    // MAX preserves any already persisted time; idle edits are never copied from memory.
+    let now = timestamp(Utc::now());
+    Ok(sqlx::query_as("UPDATE play_sessions SET raw_duration_seconds = MAX(raw_duration_seconds, ?), idle_deduction_seconds = MIN(idle_deduction_seconds, MAX(raw_duration_seconds, ?)), effective_duration_seconds = MAX(0, MAX(raw_duration_seconds, ?) - idle_deduction_seconds), checkpoint_at = ?, ended_at = CASE WHEN ? THEN ? ELSE ended_at END, status = CASE WHEN ? THEN 'completed' ELSE status END, updated_at = ? WHERE id = ? AND status = 'running' RETURNING *")
+        .bind(raw).bind(raw).bind(raw).bind(&now)
+        .bind(completed).bind(&now).bind(completed).bind(&now)
+        .bind(id).fetch_optional(pool).await?)
+}
+
+async fn ingest_at_end(pool: &SqlitePool, project_id: &str) {
+    if let Err(error) = install_metrics_service::ingest_project_metrics(pool, project_id).await {
+        log_service::warn("play_session.metrics", error.to_string());
+    }
+}
+
+pub async fn stop_tracking(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    input: StopPlaySessionTrackingInput,
+) -> Result<PlaySession, AppError> {
+    let old = get(pool, &input.project_id, &input.session_id).await?;
+    let sender = trackers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&input.session_id)
+        .cloned();
+    if let Some(sender) = sender {
+        let _ = sender.send(true);
+        // The receiver is dropped only after final persistence and metrics ingestion.
+        sender.closed().await;
+    }
+    if let Some(row) = checkpoint(pool, &old.id, old.raw_duration_seconds, true).await? {
+        ingest_at_end(pool, &row.project_id).await;
+    }
+    let row = get(pool, &input.project_id, &input.session_id).await?;
+    emit(app, &row);
+    Ok(row)
+}
+
+pub async fn delete_session(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    input: DeletePlaySessionInput,
+) -> Result<(), AppError> {
+    let row = get(pool, &input.project_id, &input.session_id).await?;
+    if row.status == "running" {
+        return Err(AppError::Validation(
+            "当前游玩会话正在计时中，请先停止追踪后再删除".into(),
+        ));
+    }
+    sqlx::query(
+        "DELETE FROM play_sessions WHERE project_id = ? AND id = ? AND status != 'running'",
+    )
+    .bind(&input.project_id)
+    .bind(&input.session_id)
+    .execute(pool)
+    .await?;
+    emit(app, &row);
+    Ok(())
+}
+
+pub async fn spawn_and_track(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    project_id: &str,
+    version_id: Option<&str>,
+    installation_id: Option<&str>,
+    executable: &Path,
+    engine_root: &Path,
+) -> Result<PlaySession, AppError> {
+    let mut process = process::TrackedGame::spawn(executable, engine_root)?;
+    let now = Utc::now();
+    let started_mono = Instant::now();
+    let row: PlaySession = sqlx::query_as("INSERT INTO play_sessions (id, project_id, project_version_id, installation_id, started_at, checkpoint_at, root_pid, executable_name, tracking_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *")
+        .bind(Uuid::new_v4().to_string()).bind(project_id).bind(version_id).bind(installation_id)
+        .bind(timestamp(now)).bind(timestamp(now)).bind(i64::from(process.pid()))
+        .bind(executable.file_name().map(|name| name.to_string_lossy().into_owned())).bind(process.mode())
+        .fetch_one(pool).await?;
+    let (sender, mut stop) = watch::channel(false);
+    trackers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(row.id.clone(), sender);
+    emit(app, &row);
+    let pool = pool.clone();
+    let app = app.cloned();
+    let session_id = row.id.clone();
+    let project_id = row.project_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last_mono = started_mono;
+        let mut last_wall = now;
+        let mut last_checkpoint = started_mono;
+        let mut elapsed = Duration::ZERO;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                _ = stop.changed() => {},
+            }
+            let stopped = *stop.borrow();
+            let alive = if stopped {
+                false
+            } else {
+                match process.is_alive() {
+                    Ok(alive) => alive,
+                    Err(error) => {
+                        log_service::warn("play_session.liveness", error.to_string());
+                        true // An OS query failure is not proof that the game exited.
+                    }
+                }
+            };
+            let now_mono = Instant::now();
+            let now_wall = Utc::now();
+            let step = now_mono.saturating_duration_since(last_mono);
+            let mono_delta = step.as_secs() as i64;
+            let wall_delta = (now_wall - last_wall).num_seconds().max(0);
+            if wall_delta - mono_delta > 60 || mono_delta > 120 {
+                elapsed += Duration::from_secs(step.as_secs().min(5));
+                log_service::record_event(crate::models::diagnostics::LogRecord {
+                    level: crate::models::diagnostics::LogLevel::Warn,
+                    module: "play_session".into(),
+                    event: Some("play_session.sleep_jump_clamped".into()),
+                    message: format!("clamped sleep gap: wall={wall_delta}s mono={mono_delta}s"),
+                    ..Default::default()
+                });
+            } else {
+                elapsed += step;
+            }
+            last_mono = now_mono;
+            last_wall = now_wall;
+            if !alive {
+                // Freeze the final elapsed value while retrying persistence.
+                // A transient busy/IO error must not leave an orphan running row.
+                while !pool.is_closed() {
+                    match checkpoint(&pool, &session_id, elapsed.as_secs() as i64, true).await {
+                        Ok(updated) => {
+                            ingest_at_end(&pool, &project_id).await;
+                            if let Some(updated) = updated {
+                                emit(app.as_ref(), &updated);
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            log_service::warn("play_session.finalize", error.to_string());
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                }
+                break;
+            }
+            if now_mono.duration_since(last_checkpoint) >= Duration::from_secs(15) {
+                match checkpoint(&pool, &session_id, elapsed.as_secs() as i64, false).await {
+                    Ok(Some(updated)) => emit(app.as_ref(), &updated),
+                    Ok(None) => break,
+                    Err(error) => log_service::warn("play_session.checkpoint", error.to_string()),
+                }
+                last_checkpoint = now_mono;
+            }
+        }
+        trackers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+        drop(stop);
+    });
+    Ok(row)
+}
