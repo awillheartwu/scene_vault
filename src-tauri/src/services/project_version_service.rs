@@ -373,11 +373,125 @@ pub async fn bind_installation(
         input.engine_integration_id.as_deref(),
     )
     .await?;
-    let row: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET project_version_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *")
-        .bind(input.project_version_id).bind(row.id).fetch_one(&mut *transaction).await?;
+    let previous_version_id = row.project_version_id;
+    let version_changed = previous_version_id != input.project_version_id;
+    let row: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET project_version_id = ?, metrics_inclusion = CASE WHEN ? THEN 'auto' ELSE metrics_inclusion END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *")
+        .bind(&input.project_version_id).bind(version_changed).bind(row.id).fetch_one(&mut *transaction).await?;
+    if version_changed {
+        if let Some(id) = previous_version_id.as_deref() {
+            install_metrics_service::recompute_version_metrics(
+                &mut transaction,
+                &input.project_id,
+                id,
+                false,
+            )
+            .await?;
+        }
+    }
     install_metrics_service::backfill_version(&mut transaction, &row).await?;
+    if input.add_capture_source {
+        let source_norm = normalized_path(&directory);
+        let sources: Vec<String> = sqlx::query_scalar(
+            "SELECT directory FROM project_source_directories WHERE project_id = ?",
+        )
+        .bind(&input.project_id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        if !sources
+            .iter()
+            .any(|source| normalized_path(source) == source_norm)
+        {
+            let destination: Option<String> =
+                sqlx::query_scalar("SELECT destination_directory FROM projects WHERE id = ?")
+                    .bind(&input.project_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            let overlaps = destination.as_deref().is_some_and(|destination| {
+                let destination_norm = normalized_path(destination);
+                let src = Path::new(&source_norm);
+                let dest = Path::new(&destination_norm);
+                capture_service::path_is_within(src, dest)
+                    || capture_service::path_is_within(dest, src)
+            });
+            if overlaps {
+                log_service::warn(
+                    "project_version.bind_installation",
+                    "未添加截图来源：安装目录与归档目录不能互相包含",
+                );
+            } else {
+                sqlx::query("INSERT INTO project_source_directories (id, project_id, directory, enabled) VALUES (?, ?, ?, 1)")
+                    .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&directory)
+                    .execute(&mut *transaction).await?;
+            }
+        }
+    }
     transaction.commit().await?;
     Ok(row)
+}
+
+pub async fn set_installation_metrics_inclusion(
+    pool: &SqlitePool,
+    input: SetInstallationMetricsInclusionInput,
+) -> Result<ProjectVersion, AppError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    require_project(&mut transaction, &input.project_id).await?;
+    require_version(
+        &mut transaction,
+        &input.project_id,
+        &input.project_version_id,
+    )
+    .await?;
+    match input.mode.as_str() {
+        "exclusive" | "set" => {
+            let id = input
+                .installation_id
+                .as_deref()
+                .ok_or_else(|| AppError::Validation("请选择安装记录".into()))?;
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_version_installations WHERE project_id = ? AND project_version_id = ? AND id = ? AND status = 'present')")
+                .bind(&input.project_id).bind(&input.project_version_id).bind(id)
+                .fetch_one(&mut *transaction).await?;
+            if !exists {
+                return Err(AppError::Validation(
+                    "安装记录不属于当前版本或已移除".into(),
+                ));
+            }
+            if input.mode == "exclusive" {
+                sqlx::query("UPDATE project_version_installations SET metrics_inclusion = CASE WHEN id = ? THEN 'included' ELSE 'excluded' END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND project_version_id = ? AND status = 'present'")
+                    .bind(id).bind(&input.project_id).bind(&input.project_version_id)
+                    .execute(&mut *transaction).await?;
+            } else {
+                let inclusion = input
+                    .inclusion
+                    .as_deref()
+                    .filter(|value| ["auto", "included", "excluded"].contains(value))
+                    .ok_or_else(|| AppError::Validation("无效的指标归属状态".into()))?;
+                sqlx::query("UPDATE project_version_installations SET metrics_inclusion = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND project_version_id = ? AND id = ? AND status = 'present'")
+                    .bind(inclusion).bind(&input.project_id).bind(&input.project_version_id).bind(id)
+                    .execute(&mut *transaction).await?;
+            }
+        }
+        "include_all" => {
+            sqlx::query("UPDATE project_version_installations SET metrics_inclusion = 'included', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND project_version_id = ? AND status = 'present'")
+                .bind(&input.project_id).bind(&input.project_version_id)
+                .execute(&mut *transaction).await?;
+        }
+        _ => return Err(AppError::Validation("无效的指标归属模式".into())),
+    }
+    install_metrics_service::recompute_version_metrics(
+        &mut transaction,
+        &input.project_id,
+        &input.project_version_id,
+        true,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok(
+        sqlx::query_as("SELECT * FROM project_versions WHERE project_id = ? AND id = ?")
+            .bind(&input.project_id)
+            .bind(&input.project_version_id)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 pub(crate) async fn session_version(
@@ -625,6 +739,10 @@ pub async fn get_overview(
                 present_installation_count: associated
                     .iter()
                     .filter(|row| row.status == "present")
+                    .count() as i64,
+                included_metrics_installation_count: associated
+                    .iter()
+                    .filter(|row| row.status == "present" && row.metrics_inclusion == "included")
                     .count() as i64,
                 version,
             }
@@ -939,12 +1057,38 @@ pub async fn remove_installation(
             kept_bridge_files = result.kept_files;
         }
     }
-    let installation = sqlx::query_as("UPDATE project_version_installations SET status = 'removed', removed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), engine_integration_id = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *")
-        .bind(input.project_id).bind(input.installation_id).fetch_one(pool).await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let installation: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET status = 'removed', removed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), engine_integration_id = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *")
+        .bind(&input.project_id).bind(&input.installation_id).fetch_one(&mut *transaction).await?;
+    install_metrics_service::backfill_version(&mut transaction, &installation).await?;
+    let mut removed_source_directories = Vec::new();
+    if input.remove_capture_source {
+        let install_root_norm = normalized_path(&installation.install_directory);
+        let sources: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, directory FROM project_source_directories WHERE project_id = ?",
+        )
+        .bind(&input.project_id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        for (id, directory) in sources {
+            if inside(&normalized_path(&directory), &install_root_norm) {
+                sqlx::query(
+                    "DELETE FROM project_source_directories WHERE project_id = ? AND id = ?",
+                )
+                .bind(&input.project_id)
+                .bind(id)
+                .execute(&mut *transaction)
+                .await?;
+                removed_source_directories.push(directory);
+            }
+        }
+    }
+    transaction.commit().await?;
     Ok(RemoveInstallationResult {
         installation,
         bridge_uninstalled,
         removed_bridge_files,
         kept_bridge_files,
+        removed_source_directories,
     })
 }

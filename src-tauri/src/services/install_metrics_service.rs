@@ -12,7 +12,8 @@ use super::log_service;
 use crate::{
     error::AppError,
     models::version::{
-        InstallationMetricsResult, ProjectVersionInstallation, ScanInstallationMetricsInput,
+        InstallationMetricsResult, ProjectVersion, ProjectVersionInstallation,
+        ScanInstallationMetricsInput,
     },
 };
 
@@ -42,25 +43,137 @@ pub(crate) async fn backfill_version(
     connection: &mut SqliteConnection,
     installation: &ProjectVersionInstallation,
 ) -> Result<(), AppError> {
-    let script_from_bridge = installation.detected_dialogue_source.as_deref() == Some("bridge");
-    backfill_values(connection, installation, script_from_bridge, true).await
+    if let Some(version_id) = installation.project_version_id.as_deref() {
+        recompute_version_metrics(connection, &installation.project_id, version_id, false).await?;
+    }
+    Ok(())
 }
 
-async fn backfill_values(
+pub(crate) async fn recompute_version_metrics(
     connection: &mut SqliteConnection,
-    installation: &ProjectVersionInstallation,
-    script_from_bridge: bool,
-    fill_empty_script: bool,
+    project_id: &str,
+    version_id: &str,
+    allow_override_manual: bool,
 ) -> Result<(), AppError> {
-    let Some(version_id) = installation.project_version_id.as_deref() else {
+    let version: Option<ProjectVersion> =
+        sqlx::query_as("SELECT * FROM project_versions WHERE project_id = ? AND id = ?")
+            .bind(project_id)
+            .bind(version_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    let Some(version) = version else {
         return Ok(());
     };
-    let dialogue_from_bridge = installation.detected_dialogue_source.as_deref() == Some("bridge");
-    sqlx::query("UPDATE project_versions SET script_version = CASE WHEN ? IS NOT NULL AND (script_version IS NULL OR (? AND trim(script_version) = '') OR ?) THEN ? ELSE script_version END, dialogue_count = CASE WHEN ? IS NOT NULL AND (dialogue_count_source IS NULL OR dialogue_count_source != 'manual') AND (? OR ((dialogue_count_source IS NULL OR dialogue_count_source != 'bridge') AND (dialogue_count IS NULL OR dialogue_count_source = 'static_estimate'))) THEN ? ELSE dialogue_count END, dialogue_count_source = CASE WHEN ? IS NOT NULL AND (dialogue_count_source IS NULL OR dialogue_count_source != 'manual') AND (? OR ((dialogue_count_source IS NULL OR dialogue_count_source != 'bridge') AND (dialogue_count IS NULL OR dialogue_count_source = 'static_estimate'))) THEN ? ELSE dialogue_count_source END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ?")
-        .bind(&installation.detected_script_version).bind(fill_empty_script).bind(script_from_bridge).bind(&installation.detected_script_version)
-        .bind(installation.detected_dialogue_count).bind(dialogue_from_bridge).bind(installation.detected_dialogue_count)
-        .bind(installation.detected_dialogue_count).bind(dialogue_from_bridge).bind(&installation.detected_dialogue_source)
-        .bind(&installation.project_id).bind(version_id).execute(connection).await?;
+    let installations: Vec<ProjectVersionInstallation> = sqlx::query_as(
+        "SELECT * FROM project_version_installations WHERE project_id = ? AND project_version_id = ? AND status = 'present' ORDER BY created_at ASC, id ASC",
+    ).bind(project_id).bind(version_id).fetch_all(&mut *connection).await?;
+    let mut participants: Vec<_> = installations
+        .iter()
+        .filter(|row| row.metrics_inclusion == "included")
+        .collect();
+    if participants.is_empty() {
+        // Excluded rows never compete with auto rows or explicit representatives.
+        let best = installations
+            .iter()
+            .filter(|row| {
+                row.metrics_inclusion == "auto"
+                    && (row.detected_dialogue_count.is_some()
+                        || row
+                            .detected_script_version
+                            .as_deref()
+                            .is_some_and(|script| !script.trim().is_empty()))
+            })
+            .max_by_key(|row| {
+                (
+                    row.detected_dialogue_source.as_deref() == Some("bridge"),
+                    row.metrics_detected_at.as_deref(),
+                    row.updated_at.as_str(),
+                )
+            });
+        if let Some(best) = best {
+            participants.push(best);
+        }
+    }
+    if participants.is_empty() {
+        // Keep historical/manual values when nothing present participates.
+        return Ok(());
+    }
+    let multiple = participants.len() >= 2;
+    let (agg_script, agg_dialogue, agg_source) = if !multiple {
+        let row = participants[0];
+        (
+            row.detected_script_version.clone(),
+            row.detected_dialogue_count,
+            row.detected_dialogue_source.clone(),
+        )
+    } else {
+        let counted: Vec<_> = participants
+            .iter()
+            .filter(|row| row.detected_dialogue_count.is_some())
+            .collect();
+        let (dialogue, source) = if counted.is_empty() {
+            (None, None)
+        } else {
+            let count = counted
+                .iter()
+                .filter_map(|row| row.detected_dialogue_count)
+                .try_fold(0_i64, |total, value| total.checked_add(value))
+                .ok_or_else(|| AppError::Validation("汇总对话块数量超出范围".into()))?;
+            let source = if counted
+                .iter()
+                .all(|row| row.detected_dialogue_source.as_deref() == Some("bridge"))
+            {
+                "bridge"
+            } else {
+                "static_estimate"
+            };
+            (Some(count), Some(source.to_owned()))
+        };
+        let mut scripts = Vec::new();
+        for row in &participants {
+            if let Some(script) = row
+                .detected_script_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|script| !script.is_empty())
+            {
+                if !scripts.contains(&script) {
+                    scripts.push(script);
+                }
+            }
+        }
+        let script = match scripts.len() {
+            0 => None,
+            1 => Some(scripts[0].to_owned()),
+            _ => Some(scripts.join(" + ").chars().take(120).collect()),
+        };
+        (script, dialogue, source)
+    };
+    let from_bridge = agg_source.as_deref() == Some("bridge");
+    let update_script = agg_script.is_some()
+        && (allow_override_manual
+            || version
+                .script_version
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            || from_bridge
+            || (multiple && agg_script != version.script_version));
+    let manually_locked = version.dialogue_count_source.as_deref() == Some("manual");
+    let update_dialogue = agg_dialogue.is_some()
+        && (allow_override_manual
+            || (!manually_locked
+                && (multiple
+                    || from_bridge
+                    || version.dialogue_count.is_none()
+                    || version.dialogue_count_source.as_deref() == Some("static_estimate"))));
+    if !update_script && !update_dialogue {
+        return Ok(());
+    }
+    sqlx::query("UPDATE project_versions SET script_version = CASE WHEN ? THEN ? ELSE script_version END, dialogue_count = CASE WHEN ? THEN ? ELSE dialogue_count END, dialogue_count_source = CASE WHEN ? THEN ? ELSE dialogue_count_source END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ?")
+        .bind(update_script).bind(agg_script)
+        .bind(update_dialogue).bind(agg_dialogue)
+        .bind(update_dialogue).bind(agg_source)
+        .bind(project_id).bind(version_id).execute(connection).await?;
     Ok(())
 }
 
@@ -190,11 +303,7 @@ async fn ingest_claimed(
         return Err(AppError::Validation("安装记录尚未建立，保留指标等待绑定".into()).into());
     }
     for installation in &installations {
-        // Only values actually reported in this payload may override a version.
-        let mut reported = installation.clone();
-        reported.detected_script_version = script.clone();
-        reported.detected_dialogue_count = metrics.dialogue_count;
-        backfill_values(&mut transaction, &reported, script.is_some(), true).await?;
+        backfill_version(&mut transaction, installation).await?;
     }
     transaction.commit().await?;
     Ok(installations.len() as u32)
@@ -234,17 +343,7 @@ pub async fn scan_installation_static_metrics(
     let updated: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET detected_script_version = CASE WHEN detected_dialogue_source = 'bridge' AND detected_script_version IS NOT NULL THEN detected_script_version ELSE COALESCE(?, detected_script_version) END, detected_dialogue_count = CASE WHEN detected_dialogue_source = 'bridge' AND detected_dialogue_count IS NOT NULL THEN detected_dialogue_count ELSE COALESCE(?, detected_dialogue_count) END, detected_dialogue_source = CASE WHEN detected_dialogue_source = 'bridge' AND detected_dialogue_count IS NOT NULL THEN detected_dialogue_source WHEN ? IS NOT NULL THEN 'static_estimate' ELSE detected_dialogue_source END, metrics_detected_at = CASE WHEN detected_dialogue_source = 'bridge' AND detected_dialogue_count IS NOT NULL THEN metrics_detected_at ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now') END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *")
         .bind(&scanned.script).bind(scanned.count).bind(scanned.count).bind(&input.project_id).bind(&input.installation_id)
         .fetch_one(&mut *transaction).await?;
-    let mut estimated = updated.clone();
-    estimated.detected_script_version = if old.detected_dialogue_source.as_deref() == Some("bridge")
-        && old.detected_script_version.is_some()
-    {
-        None
-    } else {
-        scanned.script.clone()
-    };
-    estimated.detected_dialogue_count = scanned.count;
-    estimated.detected_dialogue_source = Some("static_estimate".into());
-    backfill_values(&mut transaction, &estimated, false, false).await?;
+    backfill_version(&mut transaction, &updated).await?;
     transaction.commit().await?;
     Ok(result(updated, scanned))
 }

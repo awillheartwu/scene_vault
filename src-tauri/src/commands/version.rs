@@ -51,6 +51,14 @@ pub async fn bind_project_version_installation(
 }
 
 #[tauri::command]
+pub async fn set_version_installation_metrics_inclusion(
+    state: State<'_, AppState>,
+    input: SetInstallationMetricsInclusionInput,
+) -> Result<ProjectVersion, AppError> {
+    project_version_service::set_installation_metrics_inclusion(&state.pool, input).await
+}
+
+#[tauri::command]
 pub async fn preflight_remove_project_version_installation(
     state: State<'_, AppState>,
     input: PreflightRemoveInstallationInput,

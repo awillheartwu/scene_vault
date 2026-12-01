@@ -34,6 +34,7 @@ pub struct ProjectVersionSummary {
     pub archived_bytes_known_count: i64,
     pub installation_count: i64,
     pub present_installation_count: i64,
+    pub included_metrics_installation_count: i64,
     pub play_session_count: i64,
     pub total_raw_play_seconds: i64,
     pub total_idle_deduction_seconds: i64,
@@ -44,6 +45,7 @@ pub struct ProjectVersionSummary {
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectVersionInstallation {
+    pub metrics_inclusion: String,
     pub detected_script_version: Option<String>,
     pub detected_dialogue_count: Option<i64>,
     pub detected_dialogue_source: Option<String>,
@@ -129,6 +131,7 @@ pub struct RemoveInstallationResult {
     pub bridge_uninstalled: bool,
     pub removed_bridge_files: Vec<String>,
     pub kept_bridge_files: Vec<String>,
+    pub removed_source_directories: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +204,22 @@ pub struct BindVersionInstallationInput {
     pub project_version_id: Option<String>,
     pub engine_integration_id: Option<String>,
     pub install_directory: Option<String>,
+    #[serde(default)]
+    pub add_capture_source: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetInstallationMetricsInclusionInput {
+    pub project_id: String,
+    pub project_version_id: String,
+    /// "exclusive" | "set" | "include_all"
+    pub mode: String,
+    #[serde(default)]
+    pub installation_id: Option<String>,
+    /// Required when mode == "set": "auto" | "included" | "excluded"
+    #[serde(default)]
+    pub inclusion: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,6 +238,12 @@ pub struct RemoveInstallationInput {
     pub force: bool,
     #[serde(default)]
     pub uninstall_bridge: bool,
+    #[serde(default = "default_true")]
+    pub remove_capture_source: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]

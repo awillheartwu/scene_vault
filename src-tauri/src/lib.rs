@@ -390,6 +390,7 @@ pub fn run() {
             commands::version::set_active_project_version,
             commands::version::delete_project_version,
             commands::version::bind_project_version_installation,
+            commands::version::set_version_installation_metrics_inclusion,
             commands::version::preflight_remove_project_version_installation,
             commands::version::remove_project_version_installation,
             commands::version::assign_captures_version,
