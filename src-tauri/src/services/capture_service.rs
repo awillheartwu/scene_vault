@@ -10,13 +10,14 @@ use crate::{
     error::AppError,
     models::capture::{
         CaptureHistoryEntry, CaptureHistoryEntryView, CaptureHistoryPage, CaptureItem,
-        CaptureItemIdInput, CaptureItemPage, CaptureSession, ClassifyPopupContext,
-        CompleteCaptureProcessingInput, EndCaptureSessionInput, ImportDirectoryCapturesInput,
-        LabelCaptureInput, ListCaptureHistoryInput, ListCategoryItemsInput, MarkCaptureFailedInput,
+        CaptureItemIdInput, CaptureItemListResponse, CaptureItemPage, CaptureSession,
+        ClassifyPopupContext, CompleteCaptureProcessingInput, EndCaptureSessionInput,
+        ImportDirectoryCapturesInput, LabelCaptureInput, ListCaptureHistoryInput,
+        ListCaptureItemsInput, ListCategoryItemsInput, MarkCaptureFailedInput,
         RegisterCaptureInput, RelabelCaptureInput, RetryCaptureInput, SessionSourceDirectory,
         StartCaptureSessionInput, StartCaptureSessionResult, UnimportedCapture,
     },
-    services::{image_facts_service, log_service, timing::elapsed_ms},
+    services::{image_facts_service, log_service, project_version_service, timing::elapsed_ms},
 };
 
 #[derive(Debug)]
@@ -79,6 +80,12 @@ pub async fn start_session(
     input: StartCaptureSessionInput,
 ) -> Result<StartCaptureSessionResult, AppError> {
     let project_id = required(&input.project_id, "capture project id")?;
+    let project_version_id = project_version_service::session_version(
+        pool,
+        project_id,
+        input.project_version_id.as_deref(),
+    )
+    .await?;
 
     let project: (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT destination_directory, last_destination_directory FROM projects WHERE id = ?",
@@ -172,14 +179,15 @@ pub async fn start_session(
     .await?;
     let session = sqlx::query_as::<_, CaptureSession>(
         r#"
-        INSERT INTO capture_sessions (id, project_id)
-        VALUES (?, ?)
+        INSERT INTO capture_sessions (id, project_id, project_version_id)
+        VALUES (?, ?, ?)
         RETURNING
-            id, project_id, status, started_at, ended_at, created_at, updated_at
+            id, project_id, project_version_id, status, started_at, ended_at, created_at, updated_at
         "#,
     )
     .bind(Uuid::new_v4().to_string())
     .bind(project_id)
+    .bind(project_version_id)
     .fetch_one(&mut *transaction)
     .await?;
 
@@ -264,7 +272,7 @@ pub async fn list_project_recent_items(
     let items = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            item.id, item.project_id, item.session_id, item.asset_id,
+            item.id, item.project_id, item.project_version_id, item.session_id, item.asset_id,
             item.character_id, item.classification, item.source_path, item.file_size, item.modified_at_ms, item.content_hash,
             item.annotated_path, item.avatar_path, item.destination_path,
             item.destination_avatar_path, item.status, item.face_box_json, item.face_count,
@@ -302,7 +310,7 @@ pub async fn list_sessions(
         sqlx::query_as::<_, CaptureSession>(
             r#"
             SELECT
-                id, project_id, status, started_at, ended_at, created_at, updated_at
+                id, project_id, project_version_id, status, started_at, ended_at, created_at, updated_at
             FROM capture_sessions
             WHERE project_id = ?
             ORDER BY started_at DESC
@@ -315,7 +323,7 @@ pub async fn list_sessions(
         sqlx::query_as::<_, CaptureSession>(
             r#"
             SELECT
-                id, project_id, status, started_at, ended_at, created_at, updated_at
+                id, project_id, project_version_id, status, started_at, ended_at, created_at, updated_at
             FROM capture_sessions
             ORDER BY started_at DESC
             "#,
@@ -588,7 +596,7 @@ pub async fn end_session(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = 'active'
         RETURNING
-            id, project_id, status, started_at, ended_at, created_at, updated_at
+            id, project_id, project_version_id, status, started_at, ended_at, created_at, updated_at
         "#,
     )
     .bind(&outcome)
@@ -623,7 +631,7 @@ pub async fn list_items(pool: &SqlitePool, session_id: &str) -> Result<Vec<Captu
     let items = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -669,7 +677,7 @@ pub async fn list_items_paged(
     let items = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -724,7 +732,7 @@ pub async fn classify_popup_context(pool: &SqlitePool) -> Result<ClassifyPopupCo
     let items = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            item.id, item.project_id, item.session_id, item.asset_id, item.character_id,
+            item.id, item.project_id, item.project_version_id, item.session_id, item.asset_id, item.character_id,
             item.classification, item.source_path, item.file_size, item.modified_at_ms, item.content_hash,
             item.annotated_path, item.avatar_path, item.destination_path,
             item.destination_avatar_path, item.status, item.face_box_json, item.face_count,
@@ -817,6 +825,7 @@ pub async fn list_history(
         .clamp(1, MAX_HISTORY_LIMIT) as i64;
     let offset = i64::from(input.offset.unwrap_or(0)).clamp(0, 1_000_000);
     let include_private = input.include_private.unwrap_or(false);
+    let unassigned_version_only = input.unassigned_version_only == Some(true);
 
     let total: i64 = sqlx::query_scalar(
         r#"
@@ -828,6 +837,8 @@ pub async fn list_history(
           AND (? IS NULL OR item.character_id = ?)
           AND (? IS NULL OR item.status = ?)
           AND (? = 1 OR item.classification IS NULL OR item.classification != 'private')
+          AND ((? = 1 AND item.project_version_id IS NULL)
+            OR (? = 0 AND (? IS NULL OR item.project_version_id = ?)))
         "#,
     )
     .bind(project_id)
@@ -838,6 +849,10 @@ pub async fn list_history(
     .bind(status.as_deref())
     .bind(status.as_deref())
     .bind(include_private)
+    .bind(unassigned_version_only)
+    .bind(unassigned_version_only)
+    .bind(input.project_version_id.as_deref())
+    .bind(input.project_version_id.as_deref())
     .fetch_one(pool)
     .await?;
 
@@ -847,6 +862,8 @@ pub async fn list_history(
             item.id,
             item.session_id,
             session.project_id,
+            item.project_version_id,
+            version.version_label AS version_label,
             project.name AS project_name,
             session.status AS session_status,
             item.character_id,
@@ -881,11 +898,14 @@ pub async fn list_history(
         JOIN capture_sessions session ON session.id = item.session_id
         JOIN projects project ON project.id = session.project_id
         LEFT JOIN characters character ON character.id = item.character_id
+        LEFT JOIN project_versions version ON version.id = item.project_version_id
         WHERE session.project_id = ?
           AND (? IS NULL OR item.session_id = ?)
           AND (? IS NULL OR item.character_id = ?)
           AND (? IS NULL OR item.status = ?)
           AND (? = 1 OR item.classification IS NULL OR item.classification != 'private')
+          AND ((? = 1 AND item.project_version_id IS NULL)
+            OR (? = 0 AND (? IS NULL OR item.project_version_id = ?)))
         ORDER BY item.captured_at DESC, item.created_at DESC
         LIMIT ?
         OFFSET ?
@@ -899,6 +919,10 @@ pub async fn list_history(
     .bind(status.as_deref())
     .bind(status.as_deref())
     .bind(include_private)
+    .bind(unassigned_version_only)
+    .bind(unassigned_version_only)
+    .bind(input.project_version_id.as_deref())
+    .bind(input.project_version_id.as_deref())
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -1027,7 +1051,7 @@ pub async fn label_capture(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status IN ('awaiting_label', 'failed')
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -1256,7 +1280,7 @@ async fn relabel_pending_capture(
               )
           )
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -1332,7 +1356,7 @@ async fn relabel_completed_capture(
               )
           )
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -1535,7 +1559,7 @@ pub async fn complete_processing(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = 'processing'
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -1583,7 +1607,7 @@ pub(crate) async fn complete_processing_without_engine(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = 'processing'
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -1617,7 +1641,7 @@ pub async fn mark_failed(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status IN ('queued', 'processing', 'archive_pending', 'failed')
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -1689,7 +1713,7 @@ pub async fn retry_capture(
             WHERE id = ? AND status = 'completed'
               AND classification = 'person' AND annotated_path IS NULL
             RETURNING
-                id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+                id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
                 annotated_path, avatar_path, destination_path,
                 destination_avatar_path, status, face_box_json, face_count,
                 suggested_character_id, recognition_confidence, recognition_source,
@@ -1718,7 +1742,7 @@ pub async fn retry_capture(
                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
             WHERE id = ? AND status = 'failed'
             RETURNING
-                id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+                id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
                 annotated_path, avatar_path, destination_path,
                 destination_avatar_path, status, face_box_json, face_count,
                 suggested_character_id, recognition_confidence, recognition_source,
@@ -1817,7 +1841,7 @@ fn category_page_query(filter: &str, paged: bool) -> String {
     format!(
         r#"
         SELECT
-            item.id, item.project_id, item.session_id, item.asset_id, item.character_id,
+            item.id, item.project_id, item.project_version_id, item.session_id, item.asset_id, item.character_id,
             item.classification, item.source_path, item.file_size, item.modified_at_ms, item.content_hash,
             item.annotated_path, item.avatar_path, item.destination_path,
             item.destination_avatar_path, item.status, item.face_box_json, item.face_count,
@@ -2117,7 +2141,7 @@ pub(crate) async fn get_session(
     sqlx::query_as::<_, CaptureSession>(
         r#"
         SELECT
-            id, project_id, status, started_at, ended_at, created_at, updated_at
+            id, project_id, project_version_id, status, started_at, ended_at, created_at, updated_at
         FROM capture_sessions
         WHERE id = ?
         "#,
@@ -2148,7 +2172,7 @@ pub(crate) async fn get_item(
     sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -2190,7 +2214,7 @@ pub(crate) async fn claim_next_queued(
             LIMIT 1
         ) AND status = 'queued'
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -2214,7 +2238,7 @@ pub(crate) async fn peek_next_queued(
     let item = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -2243,7 +2267,7 @@ pub(crate) async fn next_awaiting_label_without_feature(
     let item = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -2375,7 +2399,7 @@ pub(crate) async fn mark_archive_pending_from_processing(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = 'processing'
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -2397,7 +2421,7 @@ pub(crate) async fn next_archive_pending(
     let item = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -2444,7 +2468,7 @@ pub(crate) async fn schedule_archive_retry(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = 'failed'
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -2523,7 +2547,7 @@ async fn register_eligible_path(
         let item = sqlx::query_as::<_, CaptureItem>(
             r#"
             SELECT
-                id, project_id, session_id, asset_id, character_id,
+                id, project_id, project_version_id, session_id, asset_id, character_id,
                 classification, source_path, file_size, modified_at_ms, content_hash,
                 annotated_path, avatar_path, destination_path,
                 destination_avatar_path, status, face_box_json, face_count,
@@ -2541,20 +2565,28 @@ async fn register_eligible_path(
         return Ok(Some((item, false)));
     }
 
+    let project_version_id = project_version_service::resolve_capture_version(
+        pool,
+        &session.project_id,
+        &source_path,
+        session.project_version_id.as_deref(),
+    )
+    .await?;
     let result = sqlx::query(
         r#"
         INSERT INTO capture_items (
-            id, project_id, session_id, source_path,
+            id, project_id, project_version_id, session_id, source_path,
             file_size, modified_at_ms, content_hash, recognition_deferred,
             source_file_state
         )
-        SELECT ?, project_id, id, ?, ?, ?, ?, ?, 'available'
+        SELECT ?, project_id, ?, id, ?, ?, ?, ?, ?, 'available'
         FROM capture_sessions
         WHERE id = ? AND status = 'active'
         ON CONFLICT DO NOTHING
         "#,
     )
     .bind(Uuid::new_v4().to_string())
+    .bind(project_version_id)
     .bind(&source_path)
     .bind(file_size)
     .bind(modified_at_ms)
@@ -2567,7 +2599,7 @@ async fn register_eligible_path(
     let item = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            id, project_id, session_id, asset_id, character_id,
+            id, project_id, project_version_id, session_id, asset_id, character_id,
             classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
@@ -2687,7 +2719,7 @@ pub(crate) async fn set_archive_pending_for_retry(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = 'failed'
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -2848,7 +2880,7 @@ async fn transition_item(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = ?
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -3169,4 +3201,63 @@ async fn verify_stable_file(path: &Path, delay: Duration) -> Result<(), AppError
         ));
     }
     Ok(())
+}
+
+pub async fn list_capture_items(
+    pool: &SqlitePool,
+    input: ListCaptureItemsInput,
+) -> Result<CaptureItemListResponse, AppError> {
+    let bounds = match (input.page, input.page_size) {
+        (None, None) => None,
+        (Some(page), Some(size)) => Some(item_page_bounds(page, size)?),
+        _ => {
+            return Err(AppError::Validation(
+                "page and pageSize must be provided together".into(),
+            ))
+        }
+    };
+    if input.project_version_id.is_none() && input.unassigned_version_only != Some(true) {
+        return match (input.page, input.page_size) {
+            (Some(page), Some(size)) => Ok(CaptureItemListResponse::Paged(
+                list_items_paged(pool, &input.session_id, page, size).await?,
+            )),
+            _ => Ok(CaptureItemListResponse::Legacy(
+                list_items(pool, &input.session_id).await?,
+            )),
+        };
+    }
+    get_session(pool, required(&input.session_id, "capture session id")?).await?;
+    let filter = "session_id = ? AND ((? = 1 AND project_version_id IS NULL) OR (? = 0 AND project_version_id = ?))";
+    let unassigned = input.unassigned_version_only == Some(true);
+    let total: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM capture_items WHERE {filter}"
+    ))
+    .bind(&input.session_id)
+    .bind(unassigned)
+    .bind(unassigned)
+    .bind(&input.project_version_id)
+    .fetch_one(pool)
+    .await?;
+    let mut query = format!("SELECT * FROM capture_items WHERE {filter} ORDER BY captured_at DESC, created_at DESC, id DESC");
+    if bounds.is_some() {
+        query.push_str(" LIMIT ? OFFSET ?");
+    }
+    let mut query = sqlx::query_as::<_, CaptureItem>(&query)
+        .bind(&input.session_id)
+        .bind(unassigned)
+        .bind(unassigned)
+        .bind(&input.project_version_id);
+    if let Some((limit, offset)) = bounds {
+        query = query.bind(limit).bind(offset);
+    }
+    let items = query.fetch_all(pool).await?;
+    Ok(match (input.page, input.page_size) {
+        (Some(page), Some(page_size)) => CaptureItemListResponse::Paged(CaptureItemPage {
+            items,
+            total,
+            page,
+            page_size,
+        }),
+        _ => CaptureItemListResponse::Legacy(items),
+    })
 }

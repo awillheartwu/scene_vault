@@ -367,6 +367,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::version::get_project_version_overview,
+            commands::version::create_project_version,
+            commands::version::update_project_version,
+            commands::version::set_active_project_version,
+            commands::version::delete_project_version,
+            commands::version::bind_project_version_installation,
+            commands::version::preflight_remove_project_version_installation,
+            commands::version::remove_project_version_installation,
+            commands::version::assign_captures_version,
             commands::data_maintenance::get_database_startup_status,
             commands::data_maintenance::preflight_database,
             commands::data_maintenance::create_database_backup,

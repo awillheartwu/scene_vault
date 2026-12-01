@@ -13,11 +13,12 @@ use crate::{
             CaptureSession, ClassifyPopupContext, CompleteCaptureProcessingInput,
             DeleteCaptureInput, DiscoverCapturesInput, DiscoverCapturesResult,
             EndCaptureSessionInput, ImportDirectoryCapturesInput, ImportedRecognitionInput,
-            LabelCaptureInput, ListCaptureHistoryInput, ListCategoryItemsInput,
-            MarkCaptureFailedInput, ProjectFileReconcileResult, ReadCaptureImageInput,
-            ReconcileCaptureFilesInput, ReconcileProjectFilesInput, RegisterCaptureInput,
-            RelabelCaptureInput, RetryCaptureInput, RetryDegradedCapturesInput,
-            StartCaptureSessionInput, StartCaptureSessionResult, UnimportedCapture,
+            LabelCaptureInput, ListCaptureHistoryInput, ListCaptureItemsInput,
+            ListCategoryItemsInput, MarkCaptureFailedInput, ProjectFileReconcileResult,
+            ReadCaptureImageInput, ReconcileCaptureFilesInput, ReconcileProjectFilesInput,
+            RegisterCaptureInput, RelabelCaptureInput, RetryCaptureInput,
+            RetryDegradedCapturesInput, StartCaptureSessionInput, StartCaptureSessionResult,
+            UnimportedCapture,
         },
         diagnostics::{LogLevel, LogRecord},
         image_facts::CaptureImageFacts,
@@ -64,18 +65,20 @@ pub async fn list_capture_items(
     session_id: String,
     page: Option<u32>,
     page_size: Option<u32>,
+    project_version_id: Option<String>,
+    unassigned_version_only: Option<bool>,
 ) -> Result<CaptureItemListResponse, AppError> {
-    match (page, page_size) {
-        (None, None) => Ok(CaptureItemListResponse::Legacy(
-            capture_service::list_items(&state.pool, &session_id).await?,
-        )),
-        (Some(page), Some(page_size)) => Ok(CaptureItemListResponse::Paged(
-            capture_service::list_items_paged(&state.pool, &session_id, page, page_size).await?,
-        )),
-        _ => Err(AppError::Validation(
-            "page and pageSize must be provided together".to_owned(),
-        )),
-    }
+    capture_service::list_capture_items(
+        &state.pool,
+        ListCaptureItemsInput {
+            session_id,
+            page,
+            page_size,
+            project_version_id,
+            unassigned_version_only,
+        },
+    )
+    .await
 }
 
 #[tauri::command]

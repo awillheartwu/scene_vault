@@ -143,7 +143,7 @@ pub async fn set_suggestion(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ?
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -206,7 +206,7 @@ pub async fn review_suggestion(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ?
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
@@ -363,7 +363,7 @@ pub async fn list_character_items(
     let items = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            item.id, item.project_id, item.session_id, item.asset_id, item.character_id,
+            item.id, item.project_id, item.project_version_id, item.session_id, item.asset_id, item.character_id,
             item.classification, item.source_path, item.file_size, item.modified_at_ms, item.content_hash,
             item.annotated_path, item.avatar_path, item.destination_path,
             item.destination_avatar_path, item.status, item.face_box_json, item.face_count,
@@ -427,7 +427,7 @@ pub async fn list_character_items_paged(
     let items = sqlx::query_as::<_, CaptureItem>(
         r#"
         SELECT
-            item.id, item.project_id, item.session_id, item.asset_id, item.character_id,
+            item.id, item.project_id, item.project_version_id, item.session_id, item.asset_id, item.character_id,
             item.classification, item.source_path, item.file_size, item.modified_at_ms, item.content_hash,
             item.annotated_path, item.avatar_path, item.destination_path,
             item.destination_avatar_path, item.status, item.face_box_json, item.face_count,

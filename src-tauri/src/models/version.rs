@@ -1,0 +1,211 @@
+use serde::{Deserialize, Deserializer, Serialize};
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectVersion {
+    pub id: String,
+    pub project_id: String,
+    pub version_label: String,
+    pub normalized_key: String,
+    pub label_source: String,
+    pub script_version: Option<String>,
+    pub dialogue_count: Option<i64>,
+    pub dialogue_count_source: Option<String>,
+    pub source_directory_name: Option<String>,
+    pub status: String,
+    pub is_active: bool,
+    pub sort_order: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectVersionSummary {
+    pub version: ProjectVersion,
+    pub total_capture_count: i64,
+    pub archived_capture_count: i64,
+    pub person_capture_count: i64,
+    pub scene_capture_count: i64,
+    pub private_capture_count: i64,
+    pub unclassified_capture_count: i64,
+    pub unarchived_capture_count: i64,
+    pub archived_bytes: i64,
+    pub archived_bytes_known_count: i64,
+    pub installation_count: i64,
+    pub present_installation_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectVersionInstallation {
+    pub id: String,
+    pub project_id: String,
+    pub project_version_id: Option<String>,
+    pub install_directory: String,
+    pub directory_name: String,
+    pub engine_integration_id: Option<String>,
+    pub status: String,
+    pub removed_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectVersionInstallationView {
+    pub installation: ProjectVersionInstallation,
+    pub directory_exists: bool,
+    pub engine: Option<String>,
+    pub engine_version: Option<String>,
+    pub bridge_version: Option<String>,
+    pub version_label: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectVersionOverview {
+    pub project_id: String,
+    pub active_version_id: Option<String>,
+    pub total_version_count: i64,
+    pub total_archived_capture_count: i64,
+    pub total_archived_bytes: i64,
+    pub unassigned_capture_count: i64,
+    pub unassigned_archived_capture_count: i64,
+    pub unassigned_archived_bytes: i64,
+    pub versions: Vec<ProjectVersionSummary>,
+    pub installations: Vec<ProjectVersionInstallationView>,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockingCaptureSummary {
+    pub id: String,
+    pub source_path: String,
+    pub status: String,
+    pub classification: String,
+    pub destination_file_state: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallationRemovalPreflight {
+    pub installation_id: String,
+    pub install_directory: String,
+    pub can_remove_safely: bool,
+    pub archive_destination_nested: bool,
+    pub blocking_reasons: Vec<String>,
+    pub warnings: Vec<String>,
+    pub unregistered_screenshot_count: u32,
+    pub unregistered_screenshot_samples: Vec<String>,
+    pub unarchived_capture_items: Vec<BlockingCaptureSummary>,
+    pub in_progress_capture_items: Vec<BlockingCaptureSummary>,
+    pub archived_capture_count: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveInstallationResult {
+    pub installation: ProjectVersionInstallation,
+    pub bridge_uninstalled: bool,
+    pub removed_bridge_files: Vec<String>,
+    pub kept_bridge_files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectVersionOverviewInput {
+    pub project_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectVersionInput {
+    pub project_id: String,
+    pub version_label: String,
+    pub label_source: Option<String>,
+    pub script_version: Option<String>,
+    pub dialogue_count: Option<i64>,
+    pub dialogue_count_source: Option<String>,
+    pub source_directory_name: Option<String>,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub set_active: bool,
+}
+
+// Missing fields retain their values; explicit JSON null clears nullable fields.
+fn nullable_patch<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectVersionInput {
+    pub project_id: String,
+    pub version_id: String,
+    pub version_label: Option<String>,
+    #[serde(default, deserialize_with = "nullable_patch")]
+    pub script_version: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_patch")]
+    pub dialogue_count: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "nullable_patch")]
+    pub dialogue_count_source: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_patch")]
+    pub source_directory_name: Option<Option<String>>,
+    pub status: Option<String>,
+    pub sort_order: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetActiveProjectVersionInput {
+    pub project_id: String,
+    pub version_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteProjectVersionInput {
+    pub project_id: String,
+    pub version_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindVersionInstallationInput {
+    pub project_id: String,
+    pub project_version_id: Option<String>,
+    pub engine_integration_id: Option<String>,
+    pub install_directory: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightRemoveInstallationInput {
+    pub project_id: String,
+    pub installation_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveInstallationInput {
+    pub project_id: String,
+    pub installation_id: String,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub uninstall_bridge: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssignCapturesVersionInput {
+    pub project_id: String,
+    pub project_version_id: Option<String>,
+    pub capture_item_ids: Vec<String>,
+}

@@ -17,3 +17,5 @@ pub mod tag;
 pub mod vision;
 
 pub mod capture_reset;
+
+pub mod version;

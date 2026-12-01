@@ -279,6 +279,17 @@ pub async fn install(
         let failures = restore_backups(&backups).await;
         return Err(install_failure_with_restore(error.into(), failures));
     }
+    if let Err(error) = super::project_version_service::ensure_bridge_installation(
+        &mut transaction,
+        project_id,
+        &integration_id,
+        &detection.engine_root,
+    )
+    .await
+    {
+        let failures = restore_backups(&backups).await;
+        return Err(install_failure_with_restore(error, failures));
+    }
     let policy_backup =
         match renpy_screenshot_settings_service::stage_snapshot(&mut transaction, &policy_path)
             .await

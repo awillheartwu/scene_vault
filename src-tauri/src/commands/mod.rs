@@ -13,3 +13,5 @@ pub mod vision;
 pub mod window;
 
 pub mod capture_edit;
+
+pub mod version;

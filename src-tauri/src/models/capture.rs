@@ -7,6 +7,7 @@ use crate::models::image_facts::{ArchiveImageFacts, SourceImageFacts};
 pub struct CaptureSession {
     pub id: String,
     pub project_id: String,
+    pub project_version_id: Option<String>,
     pub status: String,
     pub started_at: String,
     pub ended_at: Option<String>,
@@ -39,6 +40,8 @@ pub struct SessionSourceDirectory {
 #[serde(rename_all = "camelCase")]
 pub struct StartCaptureSessionInput {
     pub project_id: String,
+    #[serde(default)]
+    pub project_version_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +57,7 @@ pub struct EndCaptureSessionInput {
 pub struct CaptureItem {
     pub id: String,
     pub project_id: String,
+    pub project_version_id: Option<String>,
     pub session_id: String,
     pub asset_id: Option<String>,
     pub character_id: Option<String>,
@@ -377,6 +381,10 @@ pub struct ImportedRecognitionInput {
 #[serde(rename_all = "camelCase")]
 pub struct ListCaptureHistoryInput {
     pub project_id: String,
+    #[serde(default)]
+    pub project_version_id: Option<String>,
+    #[serde(default)]
+    pub unassigned_version_only: Option<bool>,
     pub session_id: Option<String>,
     pub character_id: Option<String>,
     pub status: Option<String>,
@@ -392,6 +400,8 @@ pub struct CaptureHistoryEntry {
     pub id: String,
     pub session_id: String,
     pub project_id: String,
+    pub project_version_id: Option<String>,
+    pub version_label: Option<String>,
     pub project_name: String,
     pub session_status: String,
     pub character_id: Option<String>,
@@ -461,4 +471,16 @@ pub struct ClassifyPopupContext {
     pub project_id: Option<String>,
     pub project_name: Option<String>,
     pub characters: Vec<crate::models::character::CharacterListEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListCaptureItemsInput {
+    pub session_id: String,
+    pub page: Option<u32>,
+    pub page_size: Option<u32>,
+    #[serde(default)]
+    pub project_version_id: Option<String>,
+    #[serde(default)]
+    pub unassigned_version_only: Option<bool>,
 }

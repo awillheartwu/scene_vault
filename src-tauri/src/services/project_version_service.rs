@@ -1,0 +1,850 @@
+use std::{collections::HashSet, path::Path};
+
+use sqlx::{SqliteConnection, SqlitePool};
+use tauri::AppHandle;
+use uuid::Uuid;
+
+use crate::{
+    error::AppError,
+    models::{engine::UninstallEngineBridgeInput, version::*},
+};
+
+use super::{capture_service, renpy_bridge_service};
+
+async fn require_project(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+) -> Result<(), AppError> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?)")
+        .bind(project_id)
+        .fetch_one(connection)
+        .await?;
+    if !exists {
+        return Err(AppError::NotFound("project".into()));
+    }
+    Ok(())
+}
+
+async fn require_version(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+    version_id: &str,
+) -> Result<ProjectVersion, AppError> {
+    sqlx::query_as("SELECT * FROM project_versions WHERE project_id = ? AND id = ?")
+        .bind(project_id)
+        .bind(version_id)
+        .fetch_optional(connection)
+        .await?
+        .ok_or_else(|| AppError::Validation("版本不属于当前项目或已删除".into()))
+}
+
+fn validate_label(label: &str) -> Result<&str, AppError> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err(AppError::Validation("版本名称不能为空".into()));
+    }
+    Ok(label)
+}
+
+fn validate_fields(
+    directory: Option<&str>,
+    count: Option<i64>,
+    source: Option<&str>,
+) -> Result<(), AppError> {
+    if directory.is_some_and(|name| {
+        name.trim().is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\\', ':', '\0'])
+    }) {
+        return Err(AppError::Validation("来源目录名称必须为单层目录名".into()));
+    }
+    if count.is_some_and(|value| value < 0) {
+        return Err(AppError::Validation("对话块数量不能为负数".into()));
+    }
+    if source.is_some_and(|value| !["bridge", "static_estimate", "manual"].contains(&value)) {
+        return Err(AppError::Validation("无效的对话块数量来源".into()));
+    }
+    Ok(())
+}
+
+pub async fn create_version(
+    pool: &SqlitePool,
+    input: CreateProjectVersionInput,
+) -> Result<ProjectVersion, AppError> {
+    let label = validate_label(&input.version_label)?;
+    validate_fields(
+        input.source_directory_name.as_deref(),
+        input.dialogue_count,
+        input.dialogue_count_source.as_deref(),
+    )?;
+    let source = input.label_source.as_deref().unwrap_or("manual");
+    if !["manual", "directory", "script_version"].contains(&source) {
+        return Err(AppError::Validation("无效的版本名称来源".into()));
+    }
+    let mut transaction = pool.begin().await?;
+    require_project(&mut transaction, &input.project_id).await?;
+    if input.set_active {
+        clear_active(&mut transaction, &input.project_id).await?;
+    }
+    let version = sqlx::query_as(
+        "INSERT INTO project_versions (id, project_id, version_label, normalized_key, label_source, script_version, dialogue_count, dialogue_count_source, source_directory_name, sort_order, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+    ).bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(label).bind(label.to_lowercase())
+        .bind(source).bind(input.script_version).bind(input.dialogue_count).bind(input.dialogue_count_source)
+        .bind(input.source_directory_name).bind(input.sort_order).bind(input.set_active)
+        .fetch_one(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(version)
+}
+
+pub async fn update_version(
+    pool: &SqlitePool,
+    input: UpdateProjectVersionInput,
+) -> Result<ProjectVersion, AppError> {
+    let mut transaction = pool.begin().await?;
+    let old = require_version(&mut transaction, &input.project_id, &input.version_id).await?;
+    let label = validate_label(input.version_label.as_deref().unwrap_or(&old.version_label))?;
+    let directory = input
+        .source_directory_name
+        .unwrap_or(old.source_directory_name);
+    let count = input.dialogue_count.unwrap_or(old.dialogue_count);
+    let source = input
+        .dialogue_count_source
+        .unwrap_or(old.dialogue_count_source);
+    validate_fields(directory.as_deref(), count, source.as_deref())?;
+    let status = input.status.as_deref().unwrap_or(&old.status);
+    if !["active", "archived"].contains(&status) {
+        return Err(AppError::Validation("无效的版本状态".into()));
+    }
+    let version = sqlx::query_as(
+        "UPDATE project_versions SET version_label = ?, normalized_key = ?, script_version = ?, dialogue_count = ?, dialogue_count_source = ?, source_directory_name = ?, status = ?, sort_order = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *",
+    ).bind(label).bind(label.to_lowercase()).bind(input.script_version.unwrap_or(old.script_version))
+        .bind(count).bind(source).bind(directory).bind(status).bind(input.sort_order.unwrap_or(old.sort_order))
+        .bind(&input.project_id).bind(&input.version_id).fetch_one(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(version)
+}
+
+async fn clear_active(connection: &mut SqliteConnection, project_id: &str) -> Result<(), AppError> {
+    sqlx::query("UPDATE project_versions SET is_active = 0, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND is_active = 1")
+        .bind(project_id).execute(connection).await?;
+    Ok(())
+}
+
+pub async fn set_active_version(
+    pool: &SqlitePool,
+    input: SetActiveProjectVersionInput,
+) -> Result<(), AppError> {
+    let mut transaction = pool.begin().await?;
+    require_project(&mut transaction, &input.project_id).await?;
+    if let Some(id) = &input.version_id {
+        require_version(&mut transaction, &input.project_id, id).await?;
+    }
+    clear_active(&mut transaction, &input.project_id).await?;
+    if let Some(id) = input.version_id {
+        sqlx::query("UPDATE project_versions SET is_active = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ?")
+            .bind(&input.project_id).bind(id).execute(&mut *transaction).await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+pub async fn delete_version(
+    pool: &SqlitePool,
+    input: DeleteProjectVersionInput,
+) -> Result<(), AppError> {
+    let mut transaction = pool.begin().await?;
+    require_version(&mut transaction, &input.project_id, &input.version_id).await?;
+    sqlx::query("DELETE FROM project_versions WHERE project_id = ? AND id = ?")
+        .bind(input.project_id)
+        .bind(input.version_id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Lexical normalization works for native Windows and UNC paths even on other hosts.
+/// Comparison always uses a segment boundary, never a raw string prefix alone.
+fn normalized_path(path: &str) -> String {
+    let slashes = path.trim().replace('\\', "/");
+    let path = slashes.strip_prefix("//?/").unwrap_or(&slashes);
+    let path = if path
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC/"))
+    {
+        format!("//{}", &path[4..])
+    } else {
+        path.to_owned()
+    };
+    let root = if path.starts_with("//") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments
+                    .last()
+                    .is_some_and(|last: &&str| !last.ends_with(':'))
+                {
+                    segments.pop();
+                }
+            }
+            _ => segments.push(segment),
+        }
+    }
+    format!("{root}{}", segments.join("/")).to_lowercase()
+}
+
+fn inside(path: &str, root: &str) -> bool {
+    !root.is_empty()
+        && (path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|tail| root.ends_with('/') || tail.starts_with('/')))
+}
+
+fn directory_name(path: &str) -> Result<String, AppError> {
+    let path = path.trim_end_matches(['/', '\\']);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    validate_fields(Some(name), None, None)?;
+    Ok(name.to_owned())
+}
+
+/// Called inside the bridge transaction, so a failed sync rolls back the bridge record too.
+pub(crate) async fn ensure_bridge_installation(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+    integration_id: &str,
+    install_directory: &str,
+) -> Result<ProjectVersionInstallation, AppError> {
+    ensure_installation(
+        connection,
+        project_id,
+        install_directory,
+        Some(integration_id),
+    )
+    .await
+}
+
+async fn ensure_installation(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+    directory: &str,
+    integration_id: Option<&str>,
+) -> Result<ProjectVersionInstallation, AppError> {
+    let key = normalized_path(directory);
+    let rows: Vec<ProjectVersionInstallation> = sqlx::query_as("SELECT * FROM project_version_installations WHERE project_id = ? ORDER BY CASE status WHEN 'present' THEN 0 ELSE 1 END, created_at DESC")
+        .bind(project_id).fetch_all(&mut *connection).await?;
+    if let Some(row) = rows
+        .iter()
+        .find(|row| normalized_path(&row.install_directory) == key)
+    {
+        return Ok(sqlx::query_as("UPDATE project_version_installations SET status = 'present', removed_at = NULL, engine_integration_id = COALESCE(?, engine_integration_id), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *")
+            .bind(integration_id).bind(&row.id).fetch_one(connection).await?);
+    }
+    Ok(sqlx::query_as("INSERT INTO project_version_installations (id, project_id, install_directory, directory_name, engine_integration_id) VALUES (?, ?, ?, ?, ?) RETURNING *")
+        .bind(Uuid::new_v4().to_string()).bind(project_id).bind(directory).bind(directory_name(directory)?)
+        .bind(integration_id).fetch_one(connection).await?)
+}
+
+async fn sync_integrations(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+) -> Result<(), AppError> {
+    let integrations: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, engine_root FROM project_engine_integrations WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *connection)
+    .await?;
+    for (id, directory) in integrations {
+        // Explicitly removed installations stay removed even if unverified bridge files remain.
+        let removed: Vec<String> = sqlx::query_scalar("SELECT install_directory FROM project_version_installations WHERE project_id = ? AND status = 'removed'")
+            .bind(project_id).fetch_all(&mut *connection).await?;
+        if removed
+            .iter()
+            .any(|path| normalized_path(path) == normalized_path(&directory))
+        {
+            continue;
+        }
+        ensure_bridge_installation(connection, project_id, &id, &directory).await?;
+    }
+    Ok(())
+}
+
+pub async fn bind_installation(
+    pool: &SqlitePool,
+    input: BindVersionInstallationInput,
+) -> Result<ProjectVersionInstallation, AppError> {
+    let mut transaction = pool.begin().await?;
+    require_project(&mut transaction, &input.project_id).await?;
+    if let Some(id) = &input.project_version_id {
+        require_version(&mut transaction, &input.project_id, id).await?;
+    }
+    let directory = if let Some(id) = &input.engine_integration_id {
+        let root: String = sqlx::query_scalar(
+            "SELECT engine_root FROM project_engine_integrations WHERE project_id = ? AND id = ?",
+        )
+        .bind(&input.project_id)
+        .bind(id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or_else(|| AppError::Validation("引擎安装不属于当前项目".into()))?;
+        if input
+            .install_directory
+            .as_deref()
+            .is_some_and(|path| normalized_path(path) != normalized_path(&root))
+        {
+            return Err(AppError::Validation("安装目录与引擎安装不一致".into()));
+        }
+        root
+    } else {
+        let directory = input
+            .install_directory
+            .as_deref()
+            .ok_or_else(|| AppError::Validation("请选择安装目录或引擎安装".into()))?;
+        if !Path::new(directory).is_absolute() {
+            return Err(AppError::Validation("安装目录必须为本地绝对路径".into()));
+        }
+        let metadata = tokio::fs::symlink_metadata(directory).await?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(AppError::Validation("请选择实际的安装目录".into()));
+        }
+        capture_service::path_to_string(&tokio::fs::canonicalize(directory).await?)
+    };
+    let row = ensure_installation(
+        &mut transaction,
+        &input.project_id,
+        &directory,
+        input.engine_integration_id.as_deref(),
+    )
+    .await?;
+    let row = sqlx::query_as("UPDATE project_version_installations SET project_version_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *")
+        .bind(input.project_version_id).bind(row.id).fetch_one(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(row)
+}
+
+pub(crate) async fn session_version(
+    pool: &SqlitePool,
+    project_id: &str,
+    explicit: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let mut connection = pool.acquire().await?;
+    if let Some(id) = explicit {
+        return Ok(Some(
+            require_version(&mut connection, project_id, id).await?.id,
+        ));
+    }
+    Ok(
+        sqlx::query_scalar(
+            "SELECT id FROM project_versions WHERE project_id = ? AND is_active = 1",
+        )
+        .bind(project_id)
+        .fetch_optional(&mut *connection)
+        .await?,
+    )
+}
+
+pub(crate) async fn resolve_capture_version(
+    pool: &SqlitePool,
+    project_id: &str,
+    source_path: &str,
+    session_version_id: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as("SELECT install_directory, project_version_id FROM project_version_installations WHERE project_id = ? AND status = 'present'")
+        .bind(project_id).fetch_all(pool).await?;
+    let path = normalized_path(source_path);
+    let matches: Vec<_> = rows
+        .iter()
+        .map(|(root, id)| (normalized_path(root), id))
+        .filter(|(root, _)| inside(&path, root))
+        .collect();
+    if let Some(longest) = matches.iter().map(|(root, _)| root.len()).max() {
+        let versions: HashSet<&str> = matches
+            .iter()
+            .filter(|(root, _)| root.len() == longest)
+            .filter_map(|(_, id)| id.as_deref())
+            .collect();
+        if versions.len() > 1 {
+            return Ok(None);
+        }
+        if let Some(id) = versions.into_iter().next() {
+            return Ok(Some(id.to_owned()));
+        }
+    }
+    if let Some(id) = session_version_id {
+        if !matches
+            .iter()
+            .any(|(_, version)| version.as_deref().is_some_and(|other| other != id))
+        {
+            return Ok(Some(id.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+pub async fn assign_captures_version(
+    pool: &SqlitePool,
+    input: AssignCapturesVersionInput,
+) -> Result<u64, AppError> {
+    let mut transaction = pool.begin().await?;
+    require_project(&mut transaction, &input.project_id).await?;
+    if let Some(id) = &input.project_version_id {
+        require_version(&mut transaction, &input.project_id, id).await?;
+    }
+    let mut updated = 0;
+    for id in input.capture_item_ids.iter().collect::<HashSet<_>>() {
+        let result = sqlx::query("UPDATE capture_items SET project_version_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ?")
+            .bind(&input.project_version_id).bind(&input.project_id).bind(id).execute(&mut *transaction).await?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::Validation(
+                "截图不属于当前项目或已删除，未更改任何归属".into(),
+            ));
+        }
+        updated += 1;
+    }
+    transaction.commit().await?;
+    Ok(updated)
+}
+
+#[derive(Default, sqlx::FromRow)]
+struct CaptureTotals {
+    project_version_id: Option<String>,
+    total: i64,
+    archived: i64,
+    person: i64,
+    scene: i64,
+    private: i64,
+    unclassified: i64,
+    bytes: i64,
+    bytes_known: i64,
+}
+
+pub async fn get_overview(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> Result<ProjectVersionOverview, AppError> {
+    let mut transaction = pool.begin().await?;
+    require_project(&mut transaction, project_id).await?;
+    sync_integrations(&mut transaction, project_id).await?;
+    let versions: Vec<ProjectVersion> = sqlx::query_as(
+        "SELECT * FROM project_versions WHERE project_id = ? ORDER BY sort_order, created_at, id",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *transaction)
+    .await?;
+    let installations: Vec<ProjectVersionInstallation> = sqlx::query_as(
+        "SELECT * FROM project_version_installations WHERE project_id = ? ORDER BY created_at, id",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *transaction)
+    .await?;
+    // Archive usage is an indexed SQLite aggregate, never a filesystem traversal.
+    let totals: Vec<CaptureTotals> = sqlx::query_as(
+        r#"
+        WITH captures AS (
+            SELECT c.project_version_id, c.classification,
+                (c.status = 'completed' AND c.destination_path IS NOT NULL
+                    AND c.destination_file_state != 'missing') AS archived,
+                CAST(json_extract(f.destination_json, '$.bytes') AS INTEGER) AS bytes
+            FROM capture_items c
+            LEFT JOIN capture_image_facts f ON f.capture_item_id = c.id
+            WHERE c.project_id = ?
+        )
+        SELECT project_version_id, COUNT(*) AS total, SUM(archived) AS archived,
+            SUM(classification = 'person') AS person,
+            SUM(classification = 'scene') AS scene,
+            SUM(classification = 'private') AS private,
+            SUM(classification = 'unclassified') AS unclassified,
+            SUM(CASE WHEN archived THEN COALESCE(bytes, 0) ELSE 0 END) AS bytes,
+            SUM(archived AND bytes IS NOT NULL) AS bytes_known
+        FROM captures GROUP BY project_version_id
+        "#,
+    )
+    .bind(project_id)
+    .fetch_all(&mut *transaction)
+    .await?;
+    let integration_details: Vec<(String, String, Option<String>, String)> = sqlx::query_as("SELECT id, engine, engine_version, bridge_version FROM project_engine_integrations WHERE project_id = ?")
+        .bind(project_id).fetch_all(&mut *transaction).await?;
+    transaction.commit().await?;
+    let active_version_id = versions
+        .iter()
+        .find(|row| row.is_active)
+        .map(|row| row.id.clone());
+    let total_version_count = versions.len() as i64;
+    let total_archived_capture_count = totals.iter().map(|row| row.archived).sum();
+    let total_archived_bytes = totals.iter().map(|row| row.bytes).sum();
+    let empty = CaptureTotals::default();
+    let unassigned = totals
+        .iter()
+        .find(|row| row.project_version_id.is_none())
+        .unwrap_or(&empty);
+    let mut views = Vec::new();
+    for installation in &installations {
+        let details = integration_details
+            .iter()
+            .find(|row| Some(&row.0) == installation.engine_integration_id.as_ref());
+        views.push(ProjectVersionInstallationView {
+            directory_exists: tokio::fs::metadata(&installation.install_directory)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir()),
+            engine: details.map(|row| row.1.clone()),
+            engine_version: details.and_then(|row| row.2.clone()),
+            bridge_version: details.map(|row| row.3.clone()),
+            version_label: versions
+                .iter()
+                .find(|row| Some(&row.id) == installation.project_version_id.as_ref())
+                .map(|row| row.version_label.clone()),
+            installation: installation.clone(),
+        });
+    }
+    let summaries = versions
+        .into_iter()
+        .map(|version| {
+            let total = totals
+                .iter()
+                .find(|row| row.project_version_id.as_ref() == Some(&version.id))
+                .unwrap_or(&empty);
+            let associated: Vec<_> = installations
+                .iter()
+                .filter(|row| row.project_version_id.as_ref() == Some(&version.id))
+                .collect();
+            ProjectVersionSummary {
+                total_capture_count: total.total,
+                archived_capture_count: total.archived,
+                person_capture_count: total.person,
+                scene_capture_count: total.scene,
+                private_capture_count: total.private,
+                unclassified_capture_count: total.unclassified,
+                unarchived_capture_count: total.total - total.archived,
+                archived_bytes: total.bytes,
+                archived_bytes_known_count: total.bytes_known,
+                installation_count: associated.len() as i64,
+                present_installation_count: associated
+                    .iter()
+                    .filter(|row| row.status == "present")
+                    .count() as i64,
+                version,
+            }
+        })
+        .collect();
+    Ok(ProjectVersionOverview {
+        project_id: project_id.to_owned(),
+        active_version_id,
+        total_version_count,
+        total_archived_capture_count,
+        total_archived_bytes,
+        unassigned_capture_count: unassigned.total,
+        unassigned_archived_capture_count: unassigned.archived,
+        unassigned_archived_bytes: unassigned.bytes,
+        versions: summaries,
+        installations: views,
+    })
+}
+
+async fn require_installation(
+    pool: &SqlitePool,
+    project_id: &str,
+    installation_id: &str,
+) -> Result<ProjectVersionInstallation, AppError> {
+    sqlx::query_as("SELECT * FROM project_version_installations WHERE project_id = ? AND id = ?")
+        .bind(project_id)
+        .bind(installation_id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| AppError::Validation("安装记录不属于当前项目或已删除".into()))
+}
+
+#[derive(sqlx::FromRow)]
+struct RemovalCapture {
+    id: String,
+    source_path: String,
+    status: String,
+    classification: String,
+    destination_file_state: String,
+    destination_path: Option<String>,
+    operation_owner: Option<String>,
+    content_hash: Option<String>,
+}
+
+impl RemovalCapture {
+    fn summary(&self) -> BlockingCaptureSummary {
+        BlockingCaptureSummary {
+            id: self.id.clone(),
+            source_path: self.source_path.clone(),
+            status: self.status.clone(),
+            classification: self.classification.clone(),
+            destination_file_state: self.destination_file_state.clone(),
+        }
+    }
+}
+
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions and other reparse points must not escape the installation tree.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+async fn scan_unregistered(
+    pool: &SqlitePool,
+    project_id: &str,
+    directory: &str,
+    known: &[RemovalCapture],
+) -> Result<(u32, Vec<String>), AppError> {
+    let ignored: Vec<String> = sqlx::query_scalar(
+        "SELECT content_hash FROM ignored_capture_contents WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let known_hashes: HashSet<&str> = known
+        .iter()
+        .filter_map(|row| row.content_hash.as_deref())
+        .chain(ignored.iter().map(String::as_str))
+        .collect();
+    let root = normalized_path(directory);
+    let sources: Vec<String> = sqlx::query_scalar(
+        "SELECT directory FROM project_source_directories WHERE project_id = ? ORDER BY directory",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let mut directories = vec![directory.to_owned()];
+    let mut seen = HashSet::from([root.clone()]);
+    for source in sources {
+        let key = normalized_path(&source);
+        if inside(&key, &root) && seen.insert(key) {
+            directories.push(source);
+        }
+    }
+    let mut count = 0_u32;
+    let mut samples = Vec::new();
+    for directory in directories {
+        let is_install_directory = normalized_path(&directory) == root;
+        match tokio::fs::symlink_metadata(&directory).await {
+            Ok(metadata) if is_link(&metadata) => continue,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if !is_install_directory => continue,
+            Err(_) => {
+                return Err(AppError::Validation(
+                    "安装目录无法读取，请恢复访问后重试".into(),
+                ))
+            }
+        }
+        let mut entries = match tokio::fs::read_dir(&directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) if !is_install_directory => continue,
+            Err(_) => {
+                return Err(AppError::Validation(
+                    "安装目录无法完整读取，不能确认截图是否安全".into(),
+                ))
+            }
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(_) if !is_install_directory => break,
+                Err(_) => {
+                    return Err(AppError::Validation(
+                        "安装目录枚举失败，请恢复访问后重试".into(),
+                    ))
+                }
+            };
+            let path = entry.path();
+            if !capture_service::is_supported_image(&path) {
+                continue;
+            }
+            let metadata = match tokio::fs::symlink_metadata(&path).await {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) if !is_install_directory => continue,
+                Err(_) => {
+                    return Err(AppError::Validation(
+                        "安装目录文件状态无法确认，请重试预检".into(),
+                    ))
+                }
+            };
+            if is_link(&metadata) || !metadata.is_file() {
+                continue;
+            }
+            // Hash even known paths: a later screenshot can replace an archived source.
+            let hash = match capture_service::sha256_file(&path).await {
+                Ok(hash) => hash,
+                Err(_) if !is_install_directory => continue,
+                Err(_) => {
+                    return Err(AppError::Validation(
+                        "截图内容无法读取，不能确认安装移除安全".into(),
+                    ))
+                }
+            };
+            if !known_hashes.contains(hash.as_str()) {
+                count = count.saturating_add(1);
+                if samples.len() < 50 {
+                    samples.push(capture_service::path_to_string(&path));
+                }
+            }
+        }
+    }
+    Ok((count, samples))
+}
+
+pub async fn preflight_remove_installation(
+    pool: &SqlitePool,
+    project_id: &str,
+    installation_id: &str,
+) -> Result<InstallationRemovalPreflight, AppError> {
+    let installation = require_installation(pool, project_id, installation_id).await?;
+    let root = normalized_path(&installation.install_directory);
+    let destination: Option<String> =
+        sqlx::query_scalar("SELECT destination_directory FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_one(pool)
+            .await?;
+    let archive_destination_nested = destination
+        .as_deref()
+        .is_some_and(|path| inside(&normalized_path(path), &root));
+    let known: Vec<RemovalCapture> = sqlx::query_as("SELECT id, source_path, status, classification, destination_file_state, destination_path, operation_owner, content_hash FROM capture_items WHERE project_id = ?")
+        .bind(project_id).fetch_all(pool).await?;
+    let mut in_progress_capture_items = Vec::new();
+    let mut unarchived_capture_items = Vec::new();
+    let mut archived_capture_count = 0_u32;
+    for row in known
+        .iter()
+        .filter(|row| inside(&normalized_path(&row.source_path), &root))
+    {
+        if ["queued", "processing", "archive_pending"].contains(&row.status.as_str())
+            || row.operation_owner.is_some()
+        {
+            in_progress_capture_items.push(row.summary());
+        }
+        if row.status != "completed"
+            || row.destination_path.is_none()
+            || row.destination_file_state != "available"
+        {
+            unarchived_capture_items.push(row.summary());
+        } else {
+            archived_capture_count = archived_capture_count.saturating_add(1);
+        }
+    }
+    let mut warnings = Vec::new();
+    let (unregistered_screenshot_count, unregistered_screenshot_samples) =
+        match tokio::fs::symlink_metadata(&installation.install_directory).await {
+            Ok(metadata) if is_link(&metadata) => {
+                return Err(AppError::Validation("安装目录为链接，无法安全预检".into()))
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                scan_unregistered(pool, project_id, &installation.install_directory, &known).await?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                warnings.push("安装目录已不存在；版本和已归档截图仍会保留".into());
+                (0, Vec::new())
+            }
+            _ => {
+                return Err(AppError::Validation(
+                    "安装目录不可访问，无法完成移除预检".into(),
+                ))
+            }
+        };
+    let mut blocking_reasons = Vec::new();
+    if archive_destination_nested {
+        blocking_reasons.push("归档目录位于安装目录内，必须先迁移归档目录，禁止移除此安装".into());
+    }
+    if !in_progress_capture_items.is_empty() {
+        blocking_reasons.push(format!(
+            "仍有 {} 张截图正在处理或被操作占用",
+            in_progress_capture_items.len()
+        ));
+    }
+    if !unarchived_capture_items.is_empty() {
+        blocking_reasons.push(format!(
+            "仍有 {} 张截图未安全归档",
+            unarchived_capture_items.len()
+        ));
+    }
+    if unregistered_screenshot_count > 0 {
+        blocking_reasons.push(format!(
+            "安装目录内有 {unregistered_screenshot_count} 张未登记截图"
+        ));
+    }
+    Ok(InstallationRemovalPreflight {
+        installation_id: installation.id,
+        install_directory: installation.install_directory,
+        can_remove_safely: blocking_reasons.is_empty(),
+        archive_destination_nested,
+        blocking_reasons,
+        warnings,
+        unregistered_screenshot_count,
+        unregistered_screenshot_samples,
+        unarchived_capture_items,
+        in_progress_capture_items,
+        archived_capture_count,
+    })
+}
+
+pub async fn remove_installation(
+    pool: &SqlitePool,
+    app: &AppHandle,
+    input: RemoveInstallationInput,
+) -> Result<RemoveInstallationResult, AppError> {
+    let preflight =
+        preflight_remove_installation(pool, &input.project_id, &input.installation_id).await?;
+    if preflight.archive_destination_nested
+        || !preflight.in_progress_capture_items.is_empty()
+        || (!preflight.can_remove_safely && !input.force)
+    {
+        return Err(AppError::Validation(format!(
+            "无法移除安装：{}",
+            preflight.blocking_reasons.join("；")
+        )));
+    }
+    let installation =
+        require_installation(pool, &input.project_id, &input.installation_id).await?;
+    let mut removed_bridge_files = Vec::new();
+    let mut kept_bridge_files = Vec::new();
+    let mut bridge_uninstalled = false;
+    if input.uninstall_bridge {
+        if let Some(id) = installation.engine_integration_id.as_deref() {
+            let result = renpy_bridge_service::uninstall(
+                pool,
+                Some(app),
+                UninstallEngineBridgeInput {
+                    project_id: input.project_id.clone(),
+                    integration_id: Some(id.to_owned()),
+                },
+            )
+            .await?;
+            bridge_uninstalled = result.kept_files.is_empty();
+            removed_bridge_files = result.removed_files;
+            kept_bridge_files = result.kept_files;
+        }
+    }
+    let installation = sqlx::query_as("UPDATE project_version_installations SET status = 'removed', removed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), engine_integration_id = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *")
+        .bind(input.project_id).bind(input.installation_id).fetch_one(pool).await?;
+    Ok(RemoveInstallationResult {
+        installation,
+        bridge_uninstalled,
+        removed_bridge_files,
+        kept_bridge_files,
+    })
+}

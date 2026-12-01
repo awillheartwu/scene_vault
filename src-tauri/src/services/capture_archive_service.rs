@@ -1092,7 +1092,7 @@ async fn persist_completed_archive(
             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = 'archive_pending'
         RETURNING
-            id, project_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
+            id, project_id, project_version_id, session_id, asset_id, character_id, classification, source_path, file_size, modified_at_ms, content_hash,
             annotated_path, avatar_path, destination_path,
             destination_avatar_path, status, face_box_json, face_count,
             suggested_character_id, recognition_confidence, recognition_source,
