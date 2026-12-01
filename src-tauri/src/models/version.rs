@@ -209,3 +209,23 @@ pub struct AssignCapturesVersionInput {
     pub project_version_id: Option<String>,
     pub capture_item_ids: Vec<String>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestVersionLabelInput {
+    #[serde(default)]
+    pub directory_name: Option<String>,
+    #[serde(default)]
+    pub script_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionLabelSuggestion {
+    pub suggested_label: Option<String>,
+    pub label_source: Option<String>,
+    pub confidence: String,
+    pub conflict: bool,
+    pub directory_candidate: Option<String>,
+    pub script_candidate: Option<String>,
+}

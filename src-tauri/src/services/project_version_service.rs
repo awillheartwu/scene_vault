@@ -9,7 +9,7 @@ use crate::{
     models::{engine::UninstallEngineBridgeInput, version::*},
 };
 
-use super::{capture_service, renpy_bridge_service};
+use super::{capture_service, renpy_bridge_service, version_label};
 
 async fn require_project(
     connection: &mut SqliteConnection,
@@ -89,7 +89,7 @@ pub async fn create_version(
     }
     let version = sqlx::query_as(
         "INSERT INTO project_versions (id, project_id, version_label, normalized_key, label_source, script_version, dialogue_count, dialogue_count_source, source_directory_name, sort_order, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-    ).bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(label).bind(label.to_lowercase())
+    ).bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(label).bind(version_label::normalize_version_identity(label))
         .bind(source).bind(input.script_version).bind(input.dialogue_count).bind(input.dialogue_count_source)
         .bind(input.source_directory_name).bind(input.sort_order).bind(input.set_active)
         .fetch_one(&mut *transaction).await?;
@@ -118,7 +118,7 @@ pub async fn update_version(
     }
     let version = sqlx::query_as(
         "UPDATE project_versions SET version_label = ?, normalized_key = ?, script_version = ?, dialogue_count = ?, dialogue_count_source = ?, source_directory_name = ?, status = ?, sort_order = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *",
-    ).bind(label).bind(label.to_lowercase()).bind(input.script_version.unwrap_or(old.script_version))
+    ).bind(label).bind(version_label::normalize_version_identity(label)).bind(input.script_version.unwrap_or(old.script_version))
         .bind(count).bind(source).bind(directory).bind(status).bind(input.sort_order.unwrap_or(old.sort_order))
         .bind(&input.project_id).bind(&input.version_id).fetch_one(&mut *transaction).await?;
     transaction.commit().await?;

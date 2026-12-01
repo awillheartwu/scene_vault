@@ -353,7 +353,7 @@ pub fn run() {
                     app_handle.clone(),
                 ),
             );
-            services::notes_service::run_background(pool.clone());
+            services::notes_service::run_background(pool.clone(), app_handle.clone());
             if let Err(error) = services::performance_monitor_service::start(app.handle()) {
                 services::log_service::warn(
                     "app.resources",
@@ -367,6 +367,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::version::suggest_project_version_label,
             commands::version::get_project_version_overview,
             commands::version::create_project_version,
             commands::version::update_project_version,
@@ -449,6 +450,9 @@ pub fn run() {
             commands::capture::thumbnail_cache_status,
             commands::capture::classify_popup_context,
             commands::notes::get_project_note,
+            commands::notes::list_project_notes,
+            commands::notes::refresh_project_note,
+            commands::notes::resolve_project_note_conflict,
             commands::notes::update_project_note,
             commands::notes::open_project_note,
             commands::notes::reveal_project_note,

@@ -79,3 +79,11 @@ pub async fn assign_captures_version(
 ) -> Result<u64, AppError> {
     project_version_service::assign_captures_version(&state.pool, input).await
 }
+
+#[tauri::command]
+pub fn suggest_project_version_label(input: SuggestVersionLabelInput) -> VersionLabelSuggestion {
+    crate::services::version_label::suggest_version_label(
+        input.directory_name.as_deref(),
+        input.script_version.as_deref(),
+    )
+}
