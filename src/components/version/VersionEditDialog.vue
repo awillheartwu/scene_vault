@@ -21,6 +21,12 @@ const props = defineProps<{
   open: boolean;
   projectId: string;
   version: ProjectVersion | null;
+  prefill?: {
+    versionLabel?: string | null;
+    sourceDirectoryName?: string | null;
+    scriptVersion?: string | null;
+    setActive?: boolean;
+  } | null;
 }>();
 
 const emit = defineEmits<{
@@ -152,13 +158,13 @@ watch(
       status.value = target.status;
       setActive.value = target.isActive;
     } else {
-      versionLabel.value = "";
+      versionLabel.value = props.prefill?.versionLabel?.trim() ?? "";
       labelSource.value = "manual";
-      scriptVersion.value = "";
+      scriptVersion.value = props.prefill?.scriptVersion?.trim() ?? "";
       dialogueCountText.value = "";
-      sourceDirectoryName.value = "";
+      sourceDirectoryName.value = props.prefill?.sourceDirectoryName?.trim() ?? "";
       status.value = "active";
-      setActive.value = true;
+      setActive.value = props.prefill?.setActive ?? true;
     }
     if (sourceDirectoryName.value.trim() || scriptVersion.value.trim()) {
       void runSuggestion();

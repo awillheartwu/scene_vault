@@ -4,7 +4,7 @@ import { describeError } from '@/lib/vision-errors';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Archive, ExternalLink, Eye, EyeOff, FileClock, Filter, Image, Layers, RefreshCw, Sparkles, Trash2, UserRound } from "@lucide/vue";
+import { Archive, CheckSquare, ExternalLink, Eye, EyeOff, FileClock, Filter, Image, Layers, RefreshCw, RotateCcw, Sparkles, Trash2, UserRound, X } from "@lucide/vue";
 import CaptureThumbnail from "@/components/capture/CaptureThumbnail.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
 import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
@@ -72,6 +72,9 @@ const deleteTarget = ref<CaptureHistoryEntry | null>(null);
 const resetActions = ref<InstanceType<typeof CaptureResetActions> | null>(null);
 const resetSelectedIds = ref<string[]>([]);
 const resetSelecting = ref(false);
+const versionSelecting = ref(false);
+const versionSelectedIds = ref<string[]>([]);
+const isAnySelecting = computed(() => resetSelecting.value || versionSelecting.value);
 const resetFilter = computed(() => ({
   projectId: projectId.value,
   sessionId: sessionId.value || null,
@@ -84,7 +87,18 @@ const resetFilter = computed(() => ({
   status: status.value || null,
   includePrivate: showPrivate.value,
 }));
-watch([projectId, sessionId, versionFilter, characterId, status, showPrivate], () => { resetSelectedIds.value = []; resetSelecting.value = false; });
+watch([projectId, sessionId, versionFilter, characterId, status, showPrivate], () => {
+  resetSelectedIds.value = [];
+  resetSelecting.value = false;
+  versionSelectedIds.value = [];
+  versionSelecting.value = false;
+});
+watch(resetSelecting, (active) => {
+  if (active) {
+    versionSelecting.value = false;
+    versionSelectedIds.value = [];
+  }
+});
 
 const selected = computed(() => entries.value.find((entry) => entry.id === selectedId.value) ?? entries.value[0] ?? null);
 const filtered = computed(() => entries.value);
@@ -96,30 +110,36 @@ const selectedDestinationLine = computed(() =>
   describeArchiveImage(selected.value?.destinationImage ?? null),
 );
 
+const resetSelectableIds = computed(() =>
+  filtered.value.filter((entry) => entry.classification !== "unclassified").map((entry) => entry.id),
+);
 const pageEntryIds = computed(() => filtered.value.map((entry) => entry.id));
-const unclassifiedPageIdSet = computed(
-  () =>
-    new Set(
-      filtered.value
-        .filter((entry) => entry.classification === "unclassified")
-        .map((entry) => entry.id),
-    ),
-);
-const resetEligibleSelectedIds = computed(() =>
-  resetSelectedIds.value.filter((id) => !unclassifiedPageIdSet.value.has(id)),
-);
-const allPageSelected = computed(
+const allPageSelectedForVersion = computed(
   () =>
     pageEntryIds.value.length > 0 &&
-    pageEntryIds.value.every((id) => resetSelectedIds.value.includes(id)),
+    pageEntryIds.value.every((id) => versionSelectedIds.value.includes(id)),
 );
 
-function toggleSelectPage() {
-  if (allPageSelected.value) {
+function startVersionSelection() {
+  resetSelecting.value = false;
+  resetSelectedIds.value = [];
+  versionSelectedIds.value = [];
+  versionSelecting.value = true;
+}
+
+function cancelVersionSelection() {
+  versionSelecting.value = false;
+  versionSelectedIds.value = [];
+}
+
+function toggleSelectPageForVersion() {
+  if (allPageSelectedForVersion.value) {
     const pageSet = new Set(pageEntryIds.value);
-    resetSelectedIds.value = resetSelectedIds.value.filter((id) => !pageSet.has(id));
+    versionSelectedIds.value = versionSelectedIds.value.filter((id) => !pageSet.has(id));
   } else {
-    resetSelectedIds.value = Array.from(new Set([...resetSelectedIds.value, ...pageEntryIds.value]));
+    versionSelectedIds.value = Array.from(
+      new Set([...versionSelectedIds.value, ...pageEntryIds.value]),
+    );
   }
 }
 
@@ -192,6 +212,9 @@ async function assignVersionToItems(captureItemIds: string[], targetVersionId: s
       ? versions.value.find((version) => version.id === targetVersionId)?.versionLabel ?? "指定版本"
       : "未归属版本";
     toast.success(`已将 ${updated} 张截图归属至「${label}」`);
+    if (versionSelecting.value) {
+      cancelVersionSelection();
+    }
     await load();
   } catch (error) {
     toast.error(describeError(error));
@@ -240,14 +263,22 @@ function selectEntry(entry: CaptureHistoryEntry) {
 }
 
 function onEntryClick(entry: CaptureHistoryEntry) {
-  if (!resetSelecting.value) {
-    selectEntry(entry);
+  if (resetSelecting.value) {
+    if (entry.classification === "unclassified") return;
+    selectedId.value = entry.id;
+    resetSelectedIds.value = resetSelectedIds.value.includes(entry.id)
+      ? resetSelectedIds.value.filter((id) => id !== entry.id)
+      : [...resetSelectedIds.value, entry.id];
     return;
   }
-  selectedId.value = entry.id;
-  resetSelectedIds.value = resetSelectedIds.value.includes(entry.id)
-    ? resetSelectedIds.value.filter((id) => id !== entry.id)
-    : [...resetSelectedIds.value, entry.id];
+  if (versionSelecting.value) {
+    selectedId.value = entry.id;
+    versionSelectedIds.value = versionSelectedIds.value.includes(entry.id)
+      ? versionSelectedIds.value.filter((id) => id !== entry.id)
+      : [...versionSelectedIds.value, entry.id];
+    return;
+  }
+  selectEntry(entry);
 }
 
 function buildEntryItems(entry: CaptureHistoryEntry): ContextMenuItem[] {
@@ -465,45 +496,71 @@ onBeforeUnmount(() => {
           <CaptureResetActions
             class="history-reset-actions"
             ref="resetActions"
+            triggerless
             v-model:selecting="resetSelecting"
-            menu-item-label="批量操作（撤销 / 迁移版本）"
-            select-all-label="全选筛选可撤销"
-            :has-items="filtered.length > 0"
+            select-all-label="全选筛选结果"
+            :has-items="resetSelectableIds.length > 0"
             :filter="resetFilter"
             :selected-ids="resetSelectedIds"
-            :reset-ids="resetEligibleSelectedIds"
-            :selectable-ids="pageEntryIds"
+            :selectable-ids="resetSelectableIds"
             @clear="resetSelectedIds = []"
             @select-all="resetSelectedIds = $event"
             @updated="load"
-          >
-            <template #extra-actions>
-              <button
-                type="button"
-                class="secondary-action history-batch-btn"
-                :disabled="!pageEntryIds.length"
-                @click="toggleSelectPage"
-              >
-                {{ allPageSelected ? "取消本页" : "全选本页" }}
-              </button>
-              <div v-if="versions.length > 0" class="history-batch-version">
-                <select v-model="batchAssignTargetVersion" :disabled="assigningVersion" aria-label="批量归属目标版本">
-                  <option value="">设为未归属</option>
-                  <option v-for="version in versions" :key="version.id" :value="version.id">
-                    {{ version.versionLabel }}
-                  </option>
-                </select>
-                <button
-                  type="button"
-                  class="secondary-action history-batch-btn"
-                  :disabled="assigningVersion || !resetSelectedIds.length"
-                  @click="assignVersionToItems(resetSelectedIds, batchAssignTargetVersion || null)"
-                >
-                  <Layers :size="14" />迁移版本（{{ resetSelectedIds.length }}）
-                </button>
-              </div>
-            </template>
-          </CaptureResetActions>
+          />
+          <template v-if="!isAnySelecting">
+            <button
+              v-if="resetSelectableIds.length > 0"
+              type="button"
+              class="secondary-action history-batch-btn"
+              :disabled="!projectId"
+              title="多选已分类截图，撤回为待标记并可选清理归档文件（保留版本印记）"
+              @click="resetActions?.startSelection()"
+            >
+              <RotateCcw :size="14" />撤销图片
+            </button>
+            <button
+              v-if="filtered.length > 0 && versions.length > 0"
+              type="button"
+              class="secondary-action history-batch-btn"
+              :disabled="!projectId"
+              title="多选截图（含未分类）批量修改所属游戏版本，不改动磁盘文件"
+              @click="startVersionSelection"
+            >
+              <Layers :size="14" />迁移版本
+            </button>
+          </template>
+          <div v-else-if="versionSelecting" class="history-batch-version">
+            <span class="history-batch-count">已选 {{ versionSelectedIds.length }} 张</span>
+            <button
+              type="button"
+              class="secondary-action history-batch-btn"
+              :disabled="!pageEntryIds.length"
+              @click="toggleSelectPageForVersion"
+            >
+              <CheckSquare :size="14" />{{ allPageSelectedForVersion ? "取消本页" : "全选本页" }}
+            </button>
+            <select v-model="batchAssignTargetVersion" :disabled="assigningVersion" aria-label="批量迁移目标版本">
+              <option value="">设为未归属</option>
+              <option v-for="version in versions" :key="version.id" :value="version.id">
+                {{ version.versionLabel }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="primary-action history-batch-btn"
+              :disabled="assigningVersion || !versionSelectedIds.length"
+              @click="assignVersionToItems(versionSelectedIds, batchAssignTargetVersion || null)"
+            >
+              <Layers :size="14" />迁移到该版本（{{ versionSelectedIds.length }}）
+            </button>
+            <button
+              type="button"
+              class="secondary-action history-batch-btn"
+              @click="cancelVersionSelection"
+            >
+              <X :size="14" />退出
+            </button>
+          </div>
         </div>
         <PaginationControls
           v-if="total > 0"
@@ -522,11 +579,36 @@ onBeforeUnmount(() => {
             :key="entry.id"
             role="listitem"
             class="history-row"
-            :class="{ selected: !resetSelecting && selected?.id === entry.id, 'reset-selected': resetSelecting && resetSelectedIds.includes(entry.id) }"
+            :class="{
+              selected: !isAnySelecting && selected?.id === entry.id,
+              'reset-selected':
+                (resetSelecting && resetSelectedIds.includes(entry.id)) ||
+                (versionSelecting && versionSelectedIds.includes(entry.id)),
+            }"
             @click="onEntryClick(entry)"
             @contextmenu="onEntryContext($event, entry)"
           >
-            <input v-if="resetSelecting" class="history-selection" v-model="resetSelectedIds" type="checkbox" :value="entry.id" :aria-label="`勾选 ${pathFileName(entry.sourcePath)}`" @click.stop @keydown.stop />
+            <input
+              v-if="resetSelecting"
+              class="history-selection"
+              :disabled="entry.classification === 'unclassified'"
+              v-model="resetSelectedIds"
+              type="checkbox"
+              :value="entry.id"
+              :aria-label="`勾选撤销 ${pathFileName(entry.sourcePath)}`"
+              @click.stop
+              @keydown.stop
+            />
+            <input
+              v-else-if="versionSelecting"
+              class="history-selection"
+              v-model="versionSelectedIds"
+              type="checkbox"
+              :value="entry.id"
+              :aria-label="`勾选迁移版本 ${pathFileName(entry.sourcePath)}`"
+              @click.stop
+              @keydown.stop
+            />
             <button type="button" class="history-row-select" data-context-allow :aria-label="`查看 ${pathFileName(entry.sourcePath)}`">
             <div class="history-thumb"><CaptureThumbnail :item="entry" variant="destination" fallback-variant="source" /></div>
             <div class="history-main">
@@ -671,8 +753,9 @@ onBeforeUnmount(() => {
 .history-project-filter { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: 6px; color: var(--muted-foreground); font-size: 12px; }
 .history-project-filter > span { flex: none; }
 .history-project-filter :deep(.project-select-trigger) { width: 260px; max-width: 100%; flex: 1; }
-.history-batch-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.history-batch-version { display: inline-flex; align-items: center; gap: 6px; }
+.history-batch-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.history-batch-version { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.history-batch-count { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
 .history-batch-btn { min-height: 32px; padding: 5px 10px; font-size: 12px; }
 .history-batch-version select,
 .detail-version-assign select {

@@ -23,6 +23,7 @@ export type VersionLabelSource = "manual" | "directory" | "script_version";
 export type DialogueCountSource = "bridge" | "static_estimate" | "manual";
 export type ProjectVersionStatus = "active" | "archived";
 export type InstallationStatus = "present" | "removed";
+export type MetricsInclusion = "auto" | "included" | "excluded";
 
 export interface ProjectVersion {
   id: string;
@@ -54,6 +55,7 @@ export interface ProjectVersionSummary {
   archivedBytesKnownCount: number;
   installationCount: number;
   presentInstallationCount: number;
+  includedMetricsInstallationCount: number;
   playSessionCount: number;
   totalRawPlaySeconds: number;
   totalIdleDeductionSeconds: number;
@@ -74,6 +76,7 @@ export interface ProjectVersionInstallation {
   detectedDialogueCount: number | null;
   detectedDialogueSource: "bridge" | "static_estimate" | null;
   metricsDetectedAt: string | null;
+  metricsInclusion: MetricsInclusion;
   createdAt: string;
   updatedAt: string;
 }
@@ -137,6 +140,7 @@ export interface RemoveInstallationResult {
   bridgeUninstalled: boolean;
   removedBridgeFiles: string[];
   keptBridgeFiles: string[];
+  removedSourceDirectories: string[];
 }
 
 export interface CreateProjectVersionInput {
@@ -168,6 +172,7 @@ export interface BindVersionInstallationInput {
   projectVersionId: string | null;
   engineIntegrationId?: string | null;
   installDirectory?: string | null;
+  addCaptureSource?: boolean;
 }
 
 export interface RemoveInstallationInput {
@@ -175,6 +180,15 @@ export interface RemoveInstallationInput {
   installationId: string;
   force?: boolean;
   uninstallBridge?: boolean;
+  removeCaptureSource?: boolean;
+}
+
+export interface SetInstallationMetricsInclusionInput {
+  projectId: string;
+  projectVersionId: string;
+  mode: "exclusive" | "set" | "include_all";
+  installationId?: string | null;
+  inclusion?: MetricsInclusion | null;
 }
 
 export type VersionSuggestionConfidence = "high" | "medium" | "low" | "none";
@@ -239,6 +253,7 @@ export const versionApi = {
         projectVersionId: input.projectVersionId,
         engineIntegrationId: input.engineIntegrationId ?? null,
         installDirectory: input.installDirectory ?? null,
+        addCaptureSource: input.addCaptureSource ?? false,
       },
     }),
 
@@ -254,6 +269,18 @@ export const versionApi = {
         installationId: input.installationId,
         force: input.force ?? false,
         uninstallBridge: input.uninstallBridge ?? false,
+        removeCaptureSource: input.removeCaptureSource ?? true,
+      },
+    }),
+
+  setInstallationMetricsInclusion: (input: SetInstallationMetricsInclusionInput) =>
+    invoke<ProjectVersion>("set_version_installation_metrics_inclusion", {
+      input: {
+        projectId: input.projectId,
+        projectVersionId: input.projectVersionId,
+        mode: input.mode,
+        installationId: input.installationId ?? null,
+        inclusion: input.inclusion ?? null,
       },
     }),
 

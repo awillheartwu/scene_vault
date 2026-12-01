@@ -66,6 +66,13 @@ import ProjectRenameDialog from "@/components/project/ProjectRenameDialog.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
 import NoteEditorPanel from "@/components/notes/NoteEditorPanel.vue";
 import CaptureVersionBar from "@/components/version/CaptureVersionBar.vue";
+import InstallationRemovalDialog from "@/components/version/InstallationRemovalDialog.vue";
+import {
+  versionApi,
+  type ProjectVersionInstallationView,
+  type ProjectVersionSummary,
+  type RemoveInstallationResult,
+} from "@/lib/version-api";
 import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
 import {
   captureApi,
@@ -119,8 +126,19 @@ const engineOnline = computed(
 );
 const projectId = ref("");
 const activeVersionId = ref<string | null>(null);
+const versionBarRefreshKey = ref(0);
 const sourceDirs = ref<ProjectSourceDirectory[]>([]);
 const sourceDirectoriesOpen = ref(false);
+const sourceVersionLinkOpen = ref(false);
+const sourceVersionLinkDirectory = ref("");
+const sourceVersionLinkLabel = ref("");
+const sourceVersionLinkMatched = ref<ProjectVersionSummary | null>(null);
+const sourceVersionLinkBusy = ref(false);
+const sourceRemoveChoiceOpen = ref(false);
+const sourceRemoveChoiceDir = ref<ProjectSourceDirectory | null>(null);
+const sourceRemoveChoiceInstallation = ref<ProjectVersionInstallationView | null>(null);
+const captureRemovalDialogOpen = ref(false);
+const captureRemovalTarget = ref<ProjectVersionInstallationView | null>(null);
 const projectDestination = ref("");
 const selectedItemId = ref<string | null>(null);
 const selectedCharacterId = ref<string | null>(null);
@@ -1014,6 +1032,89 @@ async function createCharacterFromSpeaker() {
   });
 }
 
+function normalizePathForCompare(value: string): string {
+  return value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+async function maybePromptVersionLinkForSource(project: string, directory: string) {
+  const dirName = pathFileName(directory);
+  if (!dirName) return;
+  try {
+    const [suggestion, overview] = await Promise.all([
+      versionApi.suggestVersionLabel({ directoryName: dirName }),
+      versionApi.getOverview(project),
+    ]);
+    if (projectId.value !== project) return;
+    const norm = normalizePathForCompare(directory);
+    const alreadyBound = overview.installations.some(
+      (entry) =>
+        entry.installation.status === "present" &&
+        entry.installation.projectVersionId !== null &&
+        normalizePathForCompare(entry.installation.installDirectory) === norm,
+    );
+    if (alreadyBound) return;
+    if (!suggestion.suggestedLabel || suggestion.confidence === "low" || suggestion.confidence === "none") {
+      return;
+    }
+    const suggested = suggestion.suggestedLabel.trim();
+    if (!suggested) return;
+    const matched =
+      overview.versions.find(
+        (entry) => entry.version.versionLabel.trim().toLowerCase() === suggested.toLowerCase(),
+      ) ?? null;
+    if (matched && matched.version.id === overview.activeVersionId) {
+      // Directory version matches the already-active version; bind silently or prompt to bind.
+    }
+    sourceVersionLinkDirectory.value = directory;
+    sourceVersionLinkLabel.value = suggested;
+    sourceVersionLinkMatched.value = matched;
+    sourceVersionLinkOpen.value = true;
+  } catch {
+    // Non-blocking hint; ignore transient errors.
+  }
+}
+
+async function confirmCreateAndBindSourceVersion() {
+  const current = projectId.value;
+  const label = sourceVersionLinkLabel.value.trim();
+  const directory = sourceVersionLinkDirectory.value;
+  if (!current || !label || !directory || sourceVersionLinkBusy.value) return;
+  sourceVersionLinkBusy.value = true;
+  try {
+    const existing = sourceVersionLinkMatched.value;
+    let targetVersionId: string;
+    let targetLabel: string;
+    if (existing && existing.version.versionLabel.trim().toLowerCase() === label.toLowerCase()) {
+      targetVersionId = existing.version.id;
+      targetLabel = existing.version.versionLabel;
+      await versionApi.setActiveVersion(current, targetVersionId);
+    } else {
+      const created = await versionApi.createVersion({
+        projectId: current,
+        versionLabel: label,
+        labelSource: "directory",
+        sourceDirectoryName: pathFileName(directory) || null,
+        setActive: true,
+      });
+      targetVersionId = created.id;
+      targetLabel = created.versionLabel;
+    }
+    await versionApi.bindInstallation({
+      projectId: current,
+      projectVersionId: targetVersionId,
+      installDirectory: directory,
+    });
+    activeVersionId.value = targetVersionId;
+    versionBarRefreshKey.value += 1;
+    sourceVersionLinkOpen.value = false;
+    toast.success(`已将「${pathFileName(directory)}」绑定至版本「${targetLabel}」并设为当前活跃版本`);
+  } catch (error) {
+    toast.error(normalizeError(error));
+  } finally {
+    sourceVersionLinkBusy.value = false;
+  }
+}
+
 async function addSourceDir() {
   const current = projectId.value;
   if (!current) {
@@ -1042,15 +1143,69 @@ async function addSourceDir() {
     sourceDirs.value = directories;
     toast.success("已添加截图目录，下次开始会话时生效。");
     void detectAndMaybeInstallEngine(directory);
+    void maybePromptVersionLinkForSource(current, directory);
   });
 }
 
-async function removeSourceDir(dir: ProjectSourceDirectory) {
+async function removeSourceDirOnly(dir: ProjectSourceDirectory) {
   await runBusy(async () => {
     await captureApi.removeSourceDirectory(dir.id);
     const directories = await captureApi.listSourceDirectories(dir.projectId);
     if (projectId.value === dir.projectId) sourceDirs.value = directories;
   });
+}
+
+async function removeSourceDir(dir: ProjectSourceDirectory) {
+  try {
+    const overview = await versionApi.getOverview(dir.projectId);
+    const norm = normalizePathForCompare(dir.directory);
+    const matched =
+      overview.installations.find(
+        (entry) =>
+          entry.installation.status === "present" &&
+          normalizePathForCompare(entry.installation.installDirectory) === norm,
+      ) ?? null;
+    if (matched) {
+      sourceRemoveChoiceDir.value = dir;
+      sourceRemoveChoiceInstallation.value = matched;
+      sourceRemoveChoiceOpen.value = true;
+      return;
+    }
+  } catch {
+    // Fall back to direct source removal if version overview cannot be loaded.
+  }
+  await removeSourceDirOnly(dir);
+}
+
+async function confirmRemoveSourceOnly() {
+  const dir = sourceRemoveChoiceDir.value;
+  sourceRemoveChoiceOpen.value = false;
+  if (!dir) return;
+  await removeSourceDirOnly(dir);
+  toast.success("已停止该目录的截图监听（版本页安装记录已保留）");
+}
+
+function proceedToSafeInstallationRemoval() {
+  const target = sourceRemoveChoiceInstallation.value;
+  sourceRemoveChoiceOpen.value = false;
+  if (!target) return;
+  captureRemovalTarget.value = target;
+  captureRemovalDialogOpen.value = true;
+}
+
+async function onCaptureInstallationRemoved(result: RemoveInstallationResult) {
+  const current = projectId.value;
+  const notes: string[] = [];
+  if (result.bridgeUninstalled) notes.push("已卸载 Bridge 插件");
+  if (result.removedSourceDirectories.length > 0) notes.push("已同步撤出监听目录");
+  toast.success(
+    `已安全移除安装记录${notes.length ? `（${notes.join("、")}）` : ""}，版本历史与归档图已完整保留`,
+  );
+  if (current) {
+    sourceDirs.value = await captureApi.listSourceDirectories(current).catch(() => sourceDirs.value);
+    void loadEngineState();
+    versionBarRefreshKey.value += 1;
+  }
 }
 
 async function toggleSourceDir(dir: ProjectSourceDirectory) {
@@ -1564,6 +1719,7 @@ onBeforeUnmount(() => {
               <Pencil :size="18" />
             </button>
             <CaptureVersionBar
+              :key="`${projectId}-${versionBarRefreshKey}`"
               :project-id="projectId"
               :disabled="busy"
               @active-changed="activeVersionId = $event"
@@ -2147,6 +2303,97 @@ onBeforeUnmount(() => {
       </DialogContent>
     </Dialog>
 
+    <Dialog v-model:open="sourceVersionLinkOpen">
+      <DialogContent class="source-link-dialog">
+        <DialogTitle>发现疑似新游戏版本目录</DialogTitle>
+        <DialogDescription>
+          已添加截图来源 <strong>{{ pathFileName(sourceVersionLinkDirectory) }}</strong>，是否同步创建或绑定版本并设为当前活跃版本？
+        </DialogDescription>
+        <label class="source-link-field">
+          <span>版本名称</span>
+          <input
+            v-model="sourceVersionLinkLabel"
+            type="text"
+            placeholder="例如：0.7 / S2 / v1.0.0"
+            :disabled="sourceVersionLinkBusy"
+          />
+        </label>
+        <p class="source-link-hint" :title="sourceVersionLinkDirectory">
+          目录：{{ sourceVersionLinkDirectory }}
+        </p>
+        <div class="source-link-actions">
+          <button
+            type="button"
+            class="secondary-action"
+            :disabled="sourceVersionLinkBusy"
+            @click="sourceVersionLinkOpen = false"
+          >
+            仅保留为截图来源
+          </button>
+          <button
+            type="button"
+            class="primary-action"
+            :disabled="sourceVersionLinkBusy || !sourceVersionLinkLabel.trim()"
+            @click="confirmCreateAndBindSourceVersion"
+          >
+            {{
+              sourceVersionLinkMatched &&
+              sourceVersionLinkMatched.version.versionLabel.trim().toLowerCase() ===
+                sourceVersionLinkLabel.trim().toLowerCase()
+                ? `绑定到已有版本「${sourceVersionLinkMatched.version.versionLabel}」并设为当前`
+                : `新建版本「${sourceVersionLinkLabel.trim() || "…"}」、设为当前并绑定`
+            }}
+          </button>
+        </div>
+      </DialogContent>
+    </Dialog>
+
+    <Dialog v-model:open="sourceRemoveChoiceOpen">
+      <DialogContent class="source-link-dialog">
+        <DialogTitle>该截图来源关联了本机安装目录</DialogTitle>
+        <DialogDescription>
+          目录 <strong>{{ sourceRemoveChoiceDir?.directory }}</strong> 当前关联在{{
+            sourceRemoveChoiceInstallation?.versionLabel
+              ? `版本「${sourceRemoveChoiceInstallation.versionLabel}」`
+              : "未绑版本"
+          }}的本机安装记录中。不会删除硬盘上的游戏文件，请选择处理方式：
+        </DialogDescription>
+        <div class="source-link-actions">
+          <button
+            type="button"
+            class="secondary-action"
+            :disabled="busy"
+            @click="sourceRemoveChoiceOpen = false"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="secondary-action"
+            :disabled="busy"
+            @click="confirmRemoveSourceOnly"
+          >
+            仅停止监听（保留版本安装记录）
+          </button>
+          <button
+            type="button"
+            class="primary-action"
+            :disabled="busy"
+            @click="proceedToSafeInstallationRemoval"
+          >
+            移除关联 / 删包前安全预检（推荐）
+          </button>
+        </div>
+      </DialogContent>
+    </Dialog>
+
+    <InstallationRemovalDialog
+      v-model:open="captureRemovalDialogOpen"
+      :project-id="projectId"
+      :target="captureRemovalTarget"
+      @removed="onCaptureInstallationRemoved"
+    />
+
     <Dialog v-model:open="archivePolicyOpen">
       <DialogContent class="archive-policy-dialog">
         <DialogTitle>归档规格</DialogTitle>
@@ -2462,6 +2709,43 @@ onBeforeUnmount(() => {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+}
+
+.source-link-dialog {
+  max-width: 520px;
+}
+
+.source-link-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  font-size: 13px;
+}
+
+.source-link-field input {
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-control);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 13px;
+}
+
+.source-link-hint {
+  margin: 8px 0 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.source-link-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
 }
 
 </style>

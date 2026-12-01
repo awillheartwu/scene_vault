@@ -66,6 +66,13 @@ const errorMessage = ref("");
 
 const editDialogOpen = ref(false);
 const editTarget = ref<ProjectVersion | null>(null);
+const editPrefill = ref<{
+  versionLabel?: string | null;
+  sourceDirectoryName?: string | null;
+  scriptVersion?: string | null;
+  setActive?: boolean;
+} | null>(null);
+const splitInstallationTarget = ref<ProjectVersionInstallationView | null>(null);
 const removalDialogOpen = ref(false);
 const removalTarget = ref<ProjectVersionInstallationView | null>(null);
 const scanningInstallationId = ref<string | null>(null);
@@ -106,9 +113,20 @@ const selectedPresentInstallations = computed(() =>
   selectedInstallations.value.filter((entry) => entry.installation.status === "present"),
 );
 
+const selectedIncludedInstallations = computed(() =>
+  selectedPresentInstallations.value.filter(
+    (entry) => entry.installation.metricsInclusion === "included",
+  ),
+);
+
 const selectedInstallationMetricsConflict = computed(() => {
   const present = selectedPresentInstallations.value;
   if (present.length < 2) return null;
+  // Once the user has explicitly resolved every present installation (no `auto` left), hide the prompt.
+  const hasUnresolved = present.some(
+    (entry) => entry.installation.metricsInclusion === "auto",
+  );
+  if (!hasUnresolved) return null;
   const scripts = Array.from(
     new Set(
       present
@@ -123,8 +141,14 @@ const selectedInstallationMetricsConflict = computed(() => {
         .filter((value): value is number => value !== null),
     ),
   );
-  if (scripts.length <= 1 && dialogues.length <= 1) return null;
+  const kind: "different_or_seasons" | "same_version_variants" | "unknown" =
+    scripts.length > 1
+      ? "different_or_seasons"
+      : scripts.length === 1
+        ? "same_version_variants"
+        : "unknown";
   return {
+    kind,
     scriptMismatch: scripts.length > 1,
     dialogueMismatch: dialogues.length > 1,
     scripts,
@@ -216,18 +240,59 @@ async function loadOverview() {
 
 function openCreateDialog() {
   editTarget.value = null;
+  editPrefill.value = null;
+  splitInstallationTarget.value = null;
   editDialogOpen.value = true;
 }
 
 function openEditDialog(version: ProjectVersion) {
   editTarget.value = version;
+  editPrefill.value = null;
+  splitInstallationTarget.value = null;
   editDialogOpen.value = true;
 }
 
-function onVersionSaved(version: ProjectVersion) {
-  toast.success(editTarget.value ? `已更新版本「${version.versionLabel}」` : `已创建版本「${version.versionLabel}」`);
+function openSplitVersionDialog(entry: ProjectVersionInstallationView) {
+  editTarget.value = null;
+  splitInstallationTarget.value = entry;
+  editPrefill.value = {
+    sourceDirectoryName: entry.installation.directoryName,
+    scriptVersion: entry.detectedScriptVersion,
+    versionLabel: entry.detectedScriptVersion ?? null,
+    setActive: false,
+  };
+  editDialogOpen.value = true;
+}
+
+async function onVersionSaved(version: ProjectVersion) {
+  const splitTarget = splitInstallationTarget.value;
+  splitInstallationTarget.value = null;
+  editPrefill.value = null;
+  if (splitTarget && projectId.value) {
+    try {
+      await versionApi.bindInstallation({
+        projectId: projectId.value,
+        projectVersionId: version.id,
+        engineIntegrationId: splitTarget.installation.engineIntegrationId,
+        installDirectory: splitTarget.installation.engineIntegrationId
+          ? null
+          : splitTarget.installation.installDirectory,
+      });
+      toast.success(
+        `已拆分为新版本「${version.versionLabel}」并改绑「${splitTarget.installation.directoryName}」`,
+      );
+    } catch (error) {
+      toast.error(`版本已创建，但改绑安装目录失败：${describeError(error)}`);
+    }
+  } else {
+    toast.success(
+      editTarget.value
+        ? `已更新版本「${version.versionLabel}」`
+        : `已创建版本「${version.versionLabel}」`,
+    );
+  }
   selectedVersionId.value = version.id;
-  void loadOverview();
+  await loadOverview();
 }
 
 async function setActive(versionId: string | null) {
@@ -318,8 +383,9 @@ async function pickAndBindDirectory(versionId: string | null) {
       projectId: projectId.value,
       projectVersionId: versionId,
       installDirectory: dir,
+      addCaptureSource: true,
     });
-    toast.success("已登记并绑定本机安装目录");
+    toast.success("已登记并绑定本机安装目录，并同步加入捕获页截图来源");
     await loadOverview();
   } catch (error) {
     toast.error(describeError(error));
@@ -334,8 +400,11 @@ function openRemovalPreflight(entry: ProjectVersionInstallationView) {
 }
 
 function onInstallationRemoved(result: RemoveInstallationResult) {
-  const bridgeNote = result.bridgeUninstalled ? "并卸载了 Bridge 插件" : "";
-  toast.success(`已安全移除安装记录${bridgeNote}，版本历史与归档图已完整保留`);
+  const notes: string[] = [];
+  if (result.bridgeUninstalled) notes.push("已卸载 Bridge 插件");
+  if (result.removedSourceDirectories.length > 0) notes.push("已同步撤出捕获页监听目录");
+  const suffix = notes.length ? `（${notes.join("、")}）` : "";
+  toast.success(`已安全移除安装记录${suffix}，版本历史与归档图已完整保留`);
   void loadOverview();
 }
 
@@ -412,23 +481,60 @@ async function assignAllUnassignedToVersion() {
   }
 }
 
-async function adoptInstallationMetricsAsVersion(entry: ProjectVersionInstallationView) {
+async function setExclusiveRepresentative(entry: ProjectVersionInstallationView) {
   if (!projectId.value || !selectedSummary.value || busy.value) return;
-  if (!entry.detectedScriptVersion && entry.detectedDialogueCount === null) return;
   busy.value = true;
   try {
-    await versionApi.updateVersion({
+    await versionApi.setInstallationMetricsInclusion({
       projectId: projectId.value,
-      versionId: selectedSummary.value.version.id,
-      ...(entry.detectedScriptVersion ? { scriptVersion: entry.detectedScriptVersion } : {}),
-      ...(entry.detectedDialogueCount !== null
-        ? {
-            dialogueCount: entry.detectedDialogueCount,
-            dialogueCountSource: "manual",
-          }
-        : {}),
+      projectVersionId: selectedSummary.value.version.id,
+      mode: "exclusive",
+      installationId: entry.installation.id,
     });
-    toast.success(`已将「${entry.installation.directoryName}」的采集指标设为本版代表值`);
+    toast.success(`已将「${entry.installation.directoryName}」设为本版唯一代表（其他目录标记为未计入副本）`);
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function toggleInstallationInclusion(entry: ProjectVersionInstallationView) {
+  if (!projectId.value || !selectedSummary.value || busy.value) return;
+  const next = entry.installation.metricsInclusion === "included" ? "excluded" : "included";
+  busy.value = true;
+  try {
+    await versionApi.setInstallationMetricsInclusion({
+      projectId: projectId.value,
+      projectVersionId: selectedSummary.value.version.id,
+      mode: "set",
+      installationId: entry.installation.id,
+      inclusion: next,
+    });
+    toast.success(
+      next === "included"
+        ? `已将「${entry.installation.directoryName}」计入本版统计`
+        : `已将「${entry.installation.directoryName}」移出本版统计（保留关联）`,
+    );
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function includeAllInstallations() {
+  if (!projectId.value || !selectedSummary.value || busy.value) return;
+  busy.value = true;
+  try {
+    await versionApi.setInstallationMetricsInclusion({
+      projectId: projectId.value,
+      projectVersionId: selectedSummary.value.version.id,
+      mode: "include_all",
+    });
+    toast.success("已将当前版本全部现存安装目录计入汇总求和");
     await loadOverview();
   } catch (error) {
     toast.error(describeError(error));
@@ -665,22 +771,45 @@ onMounted(() => void initialize());
                 role="status"
               >
                 <ShieldAlert :size="16" />
-                <div>
-                  <strong>多份安装目录的采集指标存在差异</strong>
+                <div class="install-conflict-body">
+                  <strong>
+                    {{
+                      selectedInstallationMetricsConflict.kind === "same_version_variants"
+                        ? `疑似同版本（${selectedInstallationMetricsConflict.scripts[0]}）的多语言/多副本安装`
+                        : selectedInstallationMetricsConflict.kind === "different_or_seasons"
+                          ? "检测到多份安装目录的脚本版本不同（疑似分季合集或误绑不同版本）"
+                          : "当前版本关联了多份安装目录，请确认对话数统计口径"
+                    }}
+                  </strong>
                   <p>
                     <template v-if="selectedInstallationMetricsConflict.scriptMismatch">
-                      脚本版本不一致（{{ selectedInstallationMetricsConflict.scripts.join(" / ") }}）；
+                      脚本版本：{{ selectedInstallationMetricsConflict.scripts.join(" / ") }}；
                     </template>
                     <template v-if="selectedInstallationMetricsConflict.dialogueMismatch">
-                      对话数不一致（{{
+                      对话数：{{
                         selectedInstallationMetricsConflict.dialogues
                           .map((count) => count.toLocaleString())
                           .join(" / ")
                       }}
-                      句）；
+                      句；
                     </template>
-                    若是同版本中/英文双版，可点「设为本版代表值」锁定展示口径；若误将不同发行版绑在同一版本，建议先解绑并拆分为独立版本。
+                    <template v-if="selectedInstallationMetricsConflict.kind === 'same_version_variants'">
+                      推荐在主安装行点「仅以此份为代表」（避免双语重复相加）；确认后此提示将自动收起。
+                    </template>
+                    <template v-else>
+                      若是分季合集需要累计总对话数，可点「全部计入求和」或按行多选；若误将不同发行版绑在同一版本，可点该行「拆为新版本」。
+                    </template>
                   </p>
+                  <div class="install-conflict-actions">
+                    <button
+                      type="button"
+                      class="secondary-action compact-action"
+                      :disabled="busy"
+                      @click="includeAllInstallations"
+                    >
+                      <CheckCircle2 :size="13" />全部计入求和（分季/合集）
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -689,7 +818,13 @@ onMounted(() => void initialize());
                   v-for="entry in selectedInstallations"
                   :key="entry.installation.id"
                   class="install-row"
-                  :class="{ removed: entry.installation.status === 'removed' }"
+                  :class="{
+                    removed: entry.installation.status === 'removed',
+                    'install-excluded':
+                      entry.installation.status === 'present' &&
+                      selectedPresentInstallations.length > 1 &&
+                      entry.installation.metricsInclusion === 'excluded',
+                  }"
                 >
                   <div class="install-main">
                     <div class="install-title">
@@ -712,6 +847,28 @@ onMounted(() => void initialize());
                               : "目录已不存在"
                         }}
                       </span>
+                      <span
+                        v-if="
+                          entry.installation.status === 'present' &&
+                          selectedPresentInstallations.length > 1 &&
+                          entry.installation.metricsInclusion === 'included'
+                        "
+                        class="version-pill active"
+                      >
+                        {{
+                          selectedIncludedInstallations.length === 1 ? "✓ 本版代表" : "✓ 已计入求和"
+                        }}
+                      </span>
+                      <span
+                        v-else-if="
+                          entry.installation.status === 'present' &&
+                          selectedPresentInstallations.length > 1 &&
+                          entry.installation.metricsInclusion === 'excluded'
+                        "
+                        class="version-pill muted"
+                      >
+                        未计入（副本）
+                      </span>
                       <span v-if="entry.engineVersion" class="version-pill muted">
                         SDK {{ entry.engineVersion }}
                       </span>
@@ -733,15 +890,42 @@ onMounted(() => void initialize());
                     <button
                       v-if="
                         selectedPresentInstallations.length > 1 &&
-                        (entry.detectedScriptVersion || entry.detectedDialogueCount !== null)
+                        !(
+                          entry.installation.metricsInclusion === 'included' &&
+                          selectedIncludedInstallations.length === 1
+                        )
                       "
                       type="button"
                       class="secondary-action"
                       :disabled="busy"
-                      title="以此安装目录的脚本版本与对话数作为本版代表值并锁定"
-                      @click="adoptInstallationMetricsAsVersion(entry)"
+                      title="仅将此目录作为本版唯一统计代表，其他目录标记为未计入副本"
+                      @click="setExclusiveRepresentative(entry)"
                     >
-                      <CheckCircle2 :size="14" />设为本版代表值
+                      <CheckCircle2 :size="14" />仅以此份为代表
+                    </button>
+                    <button
+                      v-if="selectedPresentInstallations.length > 1"
+                      type="button"
+                      class="secondary-action"
+                      :disabled="busy"
+                      :title="
+                        entry.installation.metricsInclusion === 'included'
+                          ? '取消将此目录计入本版统计'
+                          : '一并计入本版统计（多份计入时自动累加对话数）'
+                      "
+                      @click="toggleInstallationInclusion(entry)"
+                    >
+                      {{ entry.installation.metricsInclusion === "included" ? "取消计入" : "计入求和" }}
+                    </button>
+                    <button
+                      v-if="selectedPresentInstallations.length > 1"
+                      type="button"
+                      class="secondary-action"
+                      :disabled="busy"
+                      title="以此目录新建独立版本并自动改绑过去"
+                      @click="openSplitVersionDialog(entry)"
+                    >
+                      <Layers :size="14" />拆为新版本
                     </button>
                     <button
                       v-if="entry.directoryExists"
@@ -776,7 +960,7 @@ onMounted(() => void initialize());
                       :disabled="busy"
                       @click="openRemovalPreflight(entry)"
                     >
-                      <ShieldAlert :size="14" />删包预检 / 移除
+                      <ShieldAlert :size="14" />移除关联 / 删包前预检
                     </button>
                   </div>
                 </div>
@@ -860,7 +1044,7 @@ onMounted(() => void initialize());
                   <small>
                     对话块：{{
                       selectedSummary.version.dialogueCount !== null
-                        ? `${selectedSummary.version.dialogueCount.toLocaleString()}（${dialogueSourceLabel(selectedSummary.version.dialogueCountSource)}）`
+                        ? `${selectedSummary.version.dialogueCount.toLocaleString()}（${dialogueSourceLabel(selectedSummary.version.dialogueCountSource)}${selectedSummary.includedMetricsInstallationCount >= 2 ? ` · ${selectedSummary.includedMetricsInstallationCount} 份合计` : ""}）`
                         : "未采集"
                     }}
                   </small>
@@ -1084,7 +1268,7 @@ onMounted(() => void initialize());
                       :disabled="busy"
                       @click="openRemovalPreflight(entry)"
                     >
-                      <ShieldAlert :size="14" />删包预检 / 移除
+                      <ShieldAlert :size="14" />移除关联 / 删包前预检
                     </button>
                   </div>
                 </div>
@@ -1136,6 +1320,7 @@ onMounted(() => void initialize());
       v-model:open="editDialogOpen"
       :project-id="projectId"
       :version="editTarget"
+      :prefill="editPrefill"
       @saved="onVersionSaved"
     />
 
@@ -1570,6 +1755,24 @@ onMounted(() => void initialize());
 .install-conflict-banner p {
   margin: 0;
   color: var(--muted-foreground);
+}
+
+.install-conflict-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.install-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.install-row.install-excluded {
+  opacity: 0.78;
 }
 
 .unassigned-assign-controls {

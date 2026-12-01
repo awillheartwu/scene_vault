@@ -38,6 +38,7 @@ const removing = ref(false);
 const errorMessage = ref("");
 const preflight = ref<InstallationRemovalPreflight | null>(null);
 const uninstallBridge = ref(true);
+const removeCaptureSource = ref(true);
 const confirmForce = ref(false);
 
 const hardBlocked = computed(
@@ -59,6 +60,7 @@ async function runPreflight() {
   preflight.value = null;
   confirmForce.value = false;
   uninstallBridge.value = Boolean(props.target.installation.engineIntegrationId);
+  removeCaptureSource.value = true;
   try {
     preflight.value = await versionApi.preflightRemoveInstallation(
       props.projectId,
@@ -91,6 +93,7 @@ async function executeRemoval() {
       installationId: props.target.installation.id,
       force: !preflight.value.canRemoveSafely && confirmForce.value,
       uninstallBridge: Boolean(props.target.installation.engineIntegrationId) && uninstallBridge.value,
+      removeCaptureSource: removeCaptureSource.value,
     });
     emit("removed", result);
     emit("update:open", false);
@@ -105,9 +108,9 @@ async function executeRemoval() {
 <template>
   <Dialog :open="open" @update:open="emit('update:open', $event)">
     <DialogContent class="sv-removal-dialog">
-      <DialogTitle>安全移除旧版安装预检</DialogTitle>
+      <DialogTitle>移除关联 / 删包前安全预检</DialogTitle>
       <DialogDescription>
-        移除安装记录不会删除磁盘上的游戏目录，也不会删除该版本的已归档截图与版本历史。
+        <strong>不会删除你硬盘上的游戏文件夹。</strong>此处仅在删旧包前检查截图与归档安全，并在确认后解除 Scene Vault 关联、卸载 Bridge 插件及停用对应截图来源监听；所有版本历史与已归档截图均完整保留。
       </DialogDescription>
 
       <div v-if="target" class="sv-removal-path" :title="target.installation.installDirectory">
@@ -200,6 +203,11 @@ async function executeRemoval() {
         <label v-if="target?.installation.engineIntegrationId" class="sv-removal-check">
           <input v-model="uninstallBridge" type="checkbox" :disabled="removing" />
           <span>同时安全卸载该目录的 Ren'Py Bridge 插件（仅删清单校验文件）</span>
+        </label>
+
+        <label class="sv-removal-check">
+          <input v-model="removeCaptureSource" type="checkbox" :disabled="removing" />
+          <span>同时从捕获页「截图来源」撤出该目录的监听（不删本机文件）</span>
         </label>
 
         <label
