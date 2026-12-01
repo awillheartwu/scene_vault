@@ -7,6 +7,7 @@ import {
   Camera,
   FolderKanban,
   Grid2X2,
+  Layers,
   List,
   LoaderCircle,
   Pencil,
@@ -15,6 +16,7 @@ import {
   Search,
   Trash2,
   TriangleAlert,
+  UserRound,
 } from "@lucide/vue";
 import PaginationControls from "@/components/common/PaginationControls.vue";
 import PageHeader from "@/components/layout/PageHeader.vue";
@@ -85,16 +87,22 @@ const projectMenu = useContextMenu();
 function onProjectContext(event: MouseEvent, project: ProjectOverviewSummary) {
   projectMenu.open(event, [
     {
-      id: "open",
-      label: "打开项目",
-      icon: FolderKanban,
-      action: () => openProject(project.projectId),
-    },
-    {
       id: "capture",
-      label: "继续捕获",
+      label: "打开捕获页",
       icon: Camera,
       action: () => startCapture(project.projectId),
+    },
+    {
+      id: "workbench",
+      label: "查看人物页",
+      icon: UserRound,
+      action: () => openWorkbench(project.projectId),
+    },
+    {
+      id: "versions",
+      label: "版本与游玩档案",
+      icon: Layers,
+      action: () => openVersions(project.projectId),
     },
     {
       id: "rename",
@@ -300,7 +308,17 @@ function selectProject(projectId: string) {
 
 function openProject(projectId: string) {
   selectProject(projectId);
+  void router.push("/capture");
+}
+
+function openWorkbench(projectId: string) {
+  selectProject(projectId);
   void router.push("/workbench");
+}
+
+function openVersions(projectId: string) {
+  selectProject(projectId);
+  void router.push({ path: "/versions", query: { projectId } });
 }
 
 async function launchGame(project: ProjectOverviewSummary) {
@@ -329,7 +347,7 @@ function createProject() {
     <PageHeader
       eyebrow="项目库"
       title="项目中心"
-      description="浏览所有项目，进入人物工作台或继续截图采集。"
+      description="浏览所有项目，点击直接进入捕获页，或通过右键打开人物与版本档案。"
     >
       <template #actions>
         <div class="runtime-pill" :class="{ idle: runtime?.workerStatus === 'idle' }">

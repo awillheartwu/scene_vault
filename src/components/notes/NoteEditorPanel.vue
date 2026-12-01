@@ -92,13 +92,11 @@ const activeVersionLabel = computed(() => {
 
 const fileDisplayName = computed(() => {
   if (note.value?.remotePath) {
-    return activeVersionId.value
-      ? `笔记/${pathFileName(note.value.remotePath)}`
-      : pathFileName(note.value.remotePath);
+    return `笔记/${pathFileName(note.value.remotePath)}`;
   }
   return activeVersionId.value
     ? `笔记/${activeVersionLabel.value ?? "版本随记"}.md（未配置归档目录）`
-    : "笔记.md（未配置归档目录）";
+    : "笔记/总览.md（未配置归档目录）";
 });
 
 const statusMeta = computed<{
@@ -457,8 +455,13 @@ function onWindowFocus() {
 
 watch(
   () => props.projectId,
-  () => {
-    activeVersionId.value = props.projectVersionId ?? null;
+  (nextProjectId, previousProjectId) => {
+    // When switching to a different project, clear any version ID that may still
+    // belong to the previous project until the parent emits the new project's version.
+    activeVersionId.value =
+      previousProjectId && nextProjectId !== previousProjectId
+        ? null
+        : (props.projectVersionId ?? null);
     void loadVersionsIfNeeded();
     void loadNote();
   },
@@ -549,7 +552,7 @@ defineExpose({
           aria-label="选择随记作用域"
           @change="onScopeSelectChange"
         >
-          <option value="">项目总览（笔记.md）</option>
+          <option value="">项目总览（笔记/总览.md）</option>
           <option
             v-for="ver in availableVersions"
             :key="ver.id"

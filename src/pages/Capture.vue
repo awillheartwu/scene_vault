@@ -95,7 +95,7 @@ import { toast } from "@/lib/toast";
 import CaptureEngineChips from "@/components/capture/CaptureEngineChips.vue";
 import { archiveFormatLabel, archiveSizeLabel } from "@/lib/image-facts";
 
-const { isWideLayout } = useAdaptiveLayout();
+const { isWideLayout, isUltraWideLayout } = useAdaptiveLayout();
 
 const projects = ref<Project[]>([]);
 const { engineVersions, refreshEngineBadges } = useProjectEngineBadges();
@@ -231,7 +231,7 @@ const renameTarget = ref<Project | null>(null);
 const labelPanelOpen = ref(false);
 const rightPanelTab = ref<"label" | "note">("label");
 const sessionToolsOpen = ref(true);
-const showCharacterForm = ref(false);
+const showCharacterForm = ref(true);
 const newProjectName = ref("");
 const newCharacterName = ref("");
 const { listen, isActive } = useTauriEventListeners();
@@ -1426,6 +1426,7 @@ watch(
   () => {
     // Switching projects clears the previous project's toolbar state before
     // the new state loads.
+    activeVersionId.value = null;
     engineIntegrations.value = [];
     screenshotSettingsOpen.value = false;
     screenshotSettingsWarning.value = null;
@@ -1549,7 +1550,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="project-controls">
             <ProjectSelect v-model="projectId" :projects="projects" :engine-versions="engineVersions" @open="refreshEngineBadges" />
-            <button class="icon-button" type="button" aria-label="新建项目" @click="showProjectForm = !showProjectForm">
+            <button class="icon-button" type="button" aria-label="新建项目" title="新建项目" @click="showProjectForm = !showProjectForm">
               <Plus :size="18" />
             </button>
             <button
@@ -1562,16 +1563,16 @@ onBeforeUnmount(() => {
             >
               <Pencil :size="18" />
             </button>
+            <CaptureVersionBar
+              :project-id="projectId"
+              :disabled="busy"
+              @active-changed="activeVersionId = $event"
+            />
           </div>
           <form v-if="showProjectForm" class="inline-create" @submit.prevent="createProject">
             <input v-model="newProjectName" autofocus aria-label="项目名称" placeholder="项目名称" />
             <button type="submit">创建</button>
           </form>
-          <CaptureVersionBar
-            :project-id="projectId"
-            :disabled="busy"
-            @active-changed="activeVersionId = $event"
-          />
         </section>
 
         <section class="session-stage sources-stage" aria-labelledby="session-sources-title">
@@ -1740,7 +1741,7 @@ onBeforeUnmount(() => {
       <LoaderCircle class="animate-spin" :size="24" />正在加载捕获会话…
     </div>
 
-    <div v-else class="capture-workspace">
+    <div v-else class="capture-workspace" :class="{ 'ultra-wide': isUltraWideLayout }">
       <main class="capture-stage">
         <div class="stage-heading">
           <div class="capture-heading-row">
@@ -1890,11 +1891,16 @@ onBeforeUnmount(() => {
 
       <ResponsiveDetailPanel
         v-model:open="labelPanelOpen"
-        :title="rightPanelTab === 'note' ? '快捷随记' : '角色与分类'"
-        :description="rightPanelTab === 'note' ? '记录当前版本或项目总览随记，支持与外部编辑器同步。' : '选择分类，并在人物截图中指定主角色。'"
+        :title="!isUltraWideLayout && rightPanelTab === 'note' ? '快捷随记' : '角色与分类'"
+        :description="!isUltraWideLayout && rightPanelTab === 'note' ? '记录当前版本或项目总览随记，支持与外部编辑器同步。' : '选择分类，并在人物截图中指定主角色。'"
         panel-class="label-panel"
       >
-        <div class="right-panel-tabs" role="tablist" aria-label="右侧工作栏切换">
+        <div
+          v-if="!isUltraWideLayout"
+          class="right-panel-tabs"
+          role="tablist"
+          aria-label="右侧工作栏切换"
+        >
           <button
             type="button"
             role="tab"
@@ -1917,7 +1923,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-show="rightPanelTab === 'note'" class="capture-note-pane">
+        <div v-if="!isUltraWideLayout" v-show="rightPanelTab === 'note'" class="capture-note-pane">
           <NoteEditorPanel
             v-if="projectId"
             :project-id="projectId"
@@ -1928,7 +1934,7 @@ onBeforeUnmount(() => {
           <p v-else class="character-empty">请先选择一个项目以记录随记。</p>
         </div>
 
-        <div v-show="rightPanelTab === 'label'" class="capture-label-pane">
+        <div v-show="isUltraWideLayout || rightPanelTab === 'label'" class="capture-label-pane">
         <div class="label-panel-heading">
           <div>
             <span class="eyebrow">快速分类</span>
@@ -2017,10 +2023,12 @@ onBeforeUnmount(() => {
         <div v-if="pendingClassification === 'person'" class="character-section all-characters">
           <div class="section-heading">
             <span class="section-label">全部角色</span>
-            <button type="button" @click="showCharacterForm = !showCharacterForm"><Plus :size="15" />新建</button>
+            <button type="button" @click="showCharacterForm = !showCharacterForm">
+              <Plus :size="15" />{{ showCharacterForm ? "收起" : "新建" }}
+            </button>
           </div>
           <form v-if="showCharacterForm" class="inline-create character-create" @submit.prevent="createCharacter">
-            <input v-model="newCharacterName" autofocus aria-label="角色名称" placeholder="角色名称" />
+            <input v-model="newCharacterName" aria-label="角色名称" placeholder="新建角色名称" />
             <button type="submit">添加</button>
           </form>
           <button
@@ -2071,6 +2079,27 @@ onBeforeUnmount(() => {
         </div>
         </div>
       </ResponsiveDetailPanel>
+
+      <aside
+        v-if="isUltraWideLayout"
+        class="capture-side-note-rail"
+        aria-label="快捷随记"
+      >
+        <div class="label-panel-heading">
+          <div>
+            <span class="eyebrow">双层随记</span>
+            <h2>随记</h2>
+          </div>
+        </div>
+        <NoteEditorPanel
+          v-if="projectId"
+          :project-id="projectId"
+          :project-version-id="activeVersionId"
+          compact
+          fill-height
+        />
+        <p v-else class="character-empty">请先选择一个项目以记录随记。</p>
+      </aside>
     </div>
 
     <footer class="capture-footer">
@@ -2357,12 +2386,33 @@ onBeforeUnmount(() => {
 .capture-card-select { display: block; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; }
 .capture-card-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
+.capture-workspace.ultra-wide {
+  grid-template-columns: minmax(600px, 1fr) 316px 324px;
+}
+
+.capture-side-note-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  min-height: 0;
+  padding: 20px;
+  border-left: 1px solid color-mix(in srgb, var(--capture-border) 75%, transparent);
+  background: color-mix(in srgb, var(--card) 58%, transparent);
+  backdrop-filter: var(--panel-blur);
+}
+
+.capture-side-note-rail h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
 .right-panel-tabs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
   padding: 3px;
-  margin-bottom: 10px;
+  margin-bottom: 4px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border);
   background: var(--muted);
@@ -2391,7 +2441,22 @@ onBeforeUnmount(() => {
   box-shadow: var(--card-shadow);
 }
 
-.capture-label-pane,
+.capture-label-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  flex: 1;
+  min-height: 0;
+}
+
+.capture-label-pane .character-section {
+  gap: 8px;
+}
+
+.capture-label-pane .all-characters {
+  padding-top: 10px;
+}
+
 .capture-note-pane {
   display: flex;
   flex-direction: column;

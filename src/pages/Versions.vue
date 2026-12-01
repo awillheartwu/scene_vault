@@ -357,7 +357,8 @@ onMounted(() => void initialize());
       description="按游戏发行版本管理截图归属、归档体积、游玩时长与挂机扣减、双层 Markdown 随记及安装目录安全移除。"
     >
       <template #actions>
-        <div class="versions-header-actions">
+        <div class="versions-project">
+          <span>项目</span>
           <ProjectSelect
             v-model="projectId"
             :projects="projects"
@@ -365,23 +366,23 @@ onMounted(() => void initialize());
             label="当前项目"
             @open="refreshEngineBadges"
           />
-          <button
-            type="button"
-            class="primary-action"
-            :disabled="!projectId || busy"
-            @click="openCreateDialog"
-          >
-            <Plus :size="16" />新建版本
-          </button>
-          <button
-            type="button"
-            class="secondary-action"
-            :disabled="!projectId || loading"
-            @click="loadOverview"
-          >
-            <RefreshCw :size="16" :class="{ 'animate-spin': loading }" />刷新
-          </button>
         </div>
+        <button
+          type="button"
+          class="primary-action"
+          :disabled="!projectId || busy"
+          @click="openCreateDialog"
+        >
+          <Plus :size="16" />新建版本
+        </button>
+        <button
+          type="button"
+          class="secondary-action"
+          :disabled="!projectId || loading"
+          @click="loadOverview"
+        >
+          <RefreshCw :size="16" :class="{ 'animate-spin': loading }" />刷新
+        </button>
       </template>
     </PageHeader>
 
@@ -510,40 +511,40 @@ onMounted(() => void initialize());
                   </template>
                 </p>
               </div>
-              <div class="detail-actions">
+              <div class="version-detail-actions">
                 <button
                   v-if="!selectedSummary.version.isActive"
                   type="button"
-                  class="secondary-action"
+                  class="secondary-action compact-action"
                   :disabled="busy"
                   @click="setActive(selectedSummary.version.id)"
                 >
-                  <CheckCircle2 :size="15" />设为当前
+                  <CheckCircle2 :size="14" />设为当前
                 </button>
                 <button
                   type="button"
-                  class="secondary-action"
+                  class="secondary-action compact-action"
                   :disabled="busy"
                   @click="openEditDialog(selectedSummary.version)"
                 >
-                  <Pencil :size="15" />编辑
+                  <Pencil :size="14" />编辑
                 </button>
                 <button
                   type="button"
-                  class="secondary-action"
+                  class="secondary-action compact-action"
                   :disabled="busy"
                   @click="toggleArchiveStatus(selectedSummary.version)"
                 >
-                  <Archive :size="15" />
+                  <Archive :size="14" />
                   {{ selectedSummary.version.status === "archived" ? "恢复正常" : "标为归档" }}
                 </button>
                 <button
                   type="button"
-                  class="secondary-action danger"
+                  class="secondary-action compact-action danger"
                   :disabled="busy"
                   @click="deleteVersion(selectedSummary)"
                 >
-                  <Trash2 :size="15" />删除
+                  <Trash2 :size="14" />删除
                 </button>
               </div>
             </header>
@@ -759,7 +760,7 @@ onMounted(() => void initialize());
                 <div>
                   <h3>版本随记（Markdown）</h3>
                   <p class="card-desc">
-                    支持在当前版本随记（笔记/{{ selectedSummary.version.versionLabel }}.md）与项目总览（笔记.md）之间切换；外部用 Obsidian 等编辑后可无损回读。
+                    支持在当前版本随记（笔记/{{ selectedSummary.version.versionLabel }}.md）与项目总览（笔记/总览.md）之间切换；外部用 Obsidian 等编辑后可无损回读。
                   </p>
                 </div>
               </div>
@@ -797,13 +798,13 @@ onMounted(() => void initialize());
                   升级前的历史截图或共享截图目录中无法自动判定的图片统一归在这里，可在「截图」页按需补绑版本。
                 </p>
               </div>
-              <div class="detail-actions">
+              <div class="version-detail-actions">
                 <button
                   type="button"
-                  class="secondary-action"
+                  class="secondary-action compact-action"
                   @click="jumpToScreenshots('unassigned')"
                 >
-                  <Images :size="15" />查看未归属截图（{{ overview.unassignedCaptureCount }}）
+                  <Images :size="14" />查看未归属截图（{{ overview.unassignedCaptureCount }}）
                 </button>
               </div>
             </header>
@@ -936,7 +937,7 @@ onMounted(() => void initialize());
             <section class="detail-card">
               <div class="detail-card-head">
                 <div>
-                  <h3>项目总览随记（笔记.md）</h3>
+                  <h3>项目总览随记（笔记/总览.md）</h3>
                   <p class="card-desc">
                     跨版本通用的角色印象、路线提示与整体记录；也可以直接切换查看或编辑各版本随记。
                   </p>
@@ -974,18 +975,36 @@ onMounted(() => void initialize());
 .versions-page {
   display: flex;
   flex-direction: column;
-  gap: 16px;
   min-height: 0;
   height: 100%;
-  padding: 20px 24px 24px;
+  padding: 28px;
+  background: var(--bg-gradient);
+  background-attachment: fixed;
+  color: var(--foreground);
   overflow: hidden;
 }
 
-.versions-header-actions {
+.versions-page :deep(.page-header-actions) {
+  flex-wrap: nowrap;
+}
+
+.versions-project {
   display: flex;
+  width: clamp(220px, 24vw, 320px);
+  min-width: 0;
+  flex: 0 1 auto;
   align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.versions-project > span {
+  flex: none;
+}
+
+.versions-project :deep(.project-select-trigger) {
+  flex: 1;
 }
 
 .versions-empty-card {
@@ -1010,6 +1029,7 @@ onMounted(() => void initialize());
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
+  margin-bottom: 16px;
 }
 
 .metric-tile {
@@ -1169,14 +1189,19 @@ onMounted(() => void initialize());
 
 .detail-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   flex-wrap: wrap;
-  padding: 16px 18px;
+  padding: 14px 18px;
   border-radius: var(--radius-panel);
   border: 1px solid var(--border);
   background: var(--card);
+}
+
+.detail-header > div:first-child {
+  min-width: 0;
+  flex: 1 1 240px;
 }
 
 .detail-title-row {
@@ -1199,11 +1224,19 @@ onMounted(() => void initialize());
   color: var(--muted-foreground);
 }
 
-.detail-actions {
+.version-detail-actions {
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.version-detail-actions .secondary-action {
+  height: 34px;
+  padding: 0 12px;
+  white-space: nowrap;
 }
 
 .detail-card {
@@ -1356,6 +1389,16 @@ onMounted(() => void initialize());
 .secondary-action.danger:hover:not(:disabled) {
   border-color: var(--destructive);
   color: var(--destructive);
+}
+
+@media (max-width: 1200px) {
+  .versions-page {
+    padding: 22px 24px;
+  }
+
+  .versions-page :deep(.page-header-actions) {
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 980px) {

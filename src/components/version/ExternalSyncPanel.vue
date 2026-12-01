@@ -515,7 +515,7 @@ onMounted(() => {
             <span>附带随记</span>
             <select v-model="noteScope" :disabled="pushing || previewing">
               <option value="version">当前版本随记（默认）</option>
-              <option value="project">项目总览随记（笔记.md）</option>
+              <option value="project">项目总览随记（笔记/总览.md）</option>
               <option value="none">不附带随记</option>
             </select>
           </label>
