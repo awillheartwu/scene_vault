@@ -7,10 +7,16 @@ projects ──< project_assets >── assets ──< asset_tags >── tags
     │                                 └──< collection_assets >── collections
     ├──< characters
     ├──< project_source_directories
-    ├──1 project_notes
+    ├──< project_versions ──< project_version_installations ──► project_engine_integrations
+    │        │
+    │        ├──< play_sessions
+    │        ├──< project_notes（project_version_id 可空：空为项目总览，非空为版本随记）
+    │        └──< version_external_syncs >── external_connector_profiles
+    ├──< project_external_bindings >──────── external_connector_profiles
     └──< capture_sessions ──< capture_items ──< capture_faces
                                       │              │
                                       │              └──► characters
+                                      ├──► project_versions（可空）
                                       ├──► characters
                                       └──► assets
 
@@ -157,9 +163,18 @@ library_roots ──< assets（路径归属；后续可增加显式 root_id）
 
 ### `project_notes`
 
-每个项目最多一条笔记记录。`content` 是本地 Markdown 工作副本，`remote_path` 指向
-项目归档目标目录中的 `笔记.md`；状态记录同步、失败和重试，最后同步内容用于检测外部
-冲突。完整产品语义见 [Capture Session 工作流](CAPTURE_WORKFLOW.md)。
+`content` 是本地 Markdown 工作副本，`content_revision` 在每次本地内容变更时单调递增用于同步条件写回；`last_synced_content` 作为共同基线检测外部修改与并发冲突。
+
+- 当前版本为每项目一条根笔记（`笔记.md`）；随 `S1-2` 演进后扩展可空 `project_version_id`（`NULL` 为项目根 `笔记.md`，非空为版本随记 `笔记/<安全文件名>.md`），并允许 `destination_directory` / `remote_path` 为空，确保未配归档目录时仍可离线读写 SQLite。完整产品语义见 [Capture Session 工作流](CAPTURE_WORKFLOW.md)。
+
+## 游戏版本、游玩会话与外部连接器（规划演进）
+
+以下表随 `S1-1 ~ S2` 分阶段追加迁移落地，均保持完全离线可用并遵循开源通用命名：
+
+- **`project_versions`**：独立于本机安装目录的游戏发行版本。主键 `id` 为不可变 UUID v4（作为外部推送幂等键 `svVersionId`）；保存展示标签 `version_label`、比较键 `normalized_key`、识别来源 `label_source`、游戏脚本版本 `script_version`（**严禁与引擎 SDK 字段 `engine_version` 混用**）、原文对话块总数 `dialogue_count`（`NULL` 表示未知，与 `0` 严格区分）及来源 `dialogue_count_source`、单层目录名 `source_directory_name`、只读归档状态与顺序。
+- **`project_version_installations`**：关联项目、可空 `project_version_id`、本机安装路径与可选 `project_engine_integrations`；同一版本可挂多份安装，移除安装记录不影响版本、已归档截图、随记和计时。`capture_items.project_version_id` 与 `capture_sessions.project_version_id` 可空，仅在有明确证据时固化，原地换包绝不回改历史归属。单版本归档大小由该版本截图关联的 `capture_image_facts` 聚合得出。
+- **`play_sessions`**：从应用启动游戏的游玩会话明细，启动时固化 `project_version_id`；保存起止时间、检查点时间、`raw_elapsed_seconds`、用户手动扣减的 `idle_deducted_seconds`、非负整数 `effective_seconds`、跟踪模式与状态（`running` / `completed` / `incomplete` / `manual`）。某版本权威总时长等于该版本有效会话 `effective_seconds` 的整数求和。
+- **`external_connector_profiles` / `project_external_bindings` / `version_external_syncs`**：按环境档案（`test` / `prod` / `custom`）隔离外部服务地址、系统凭据键（不存明文 PAT）、脱敏令牌前缀、作品绑定与按 `(project_version_id, profile_id)` 唯一的推送修订、冻结待发快照（含 `pushedAt`）、外部版本 ID 与已采纳修订。
 
 ## 设置
 
