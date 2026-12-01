@@ -8,7 +8,7 @@ export type CaptureFileVariant = "source" | "annotated" | "avatar" | "destinatio
 
 export interface CaptureFileIssue {
   kind: "source" | "target";
-  state: "missing" | "replaced" | "unavailable";
+  state: "missing" | "replaced" | "unavailable" | "archived_only";
   label: string;
 }
 
@@ -54,16 +54,28 @@ export function captureFileIssues(
 ): CaptureFileIssue[] {
   if (!item) return [];
   const issues: CaptureFileIssue[] = [];
+  const destinationUsable =
+    Boolean(item.destinationPath) &&
+    item.destinationFileState !== "missing" &&
+    item.destinationFileState !== "unavailable";
   const source = sourceFileIssueLabel(item.sourceFileState);
   if (
     source &&
     (item.sourceFileState === "missing" || item.sourceFileState === "replaced")
   ) {
-    issues.push({
-      kind: "source",
-      state: item.sourceFileState,
-      label: source,
-    });
+    if (item.sourceFileState === "missing" && destinationUsable) {
+      issues.push({
+        kind: "source",
+        state: "archived_only",
+        label: "已归档（原包已移除）",
+      });
+    } else {
+      issues.push({
+        kind: "source",
+        state: item.sourceFileState,
+        label: source,
+      });
+    }
   }
   const destination = destinationFileIssueLabel(item.destinationFileState);
   const avatar = avatarFileIssueLabel(item.destinationAvatarFileState);

@@ -4,6 +4,8 @@ import { useRoute, useRouter } from "vue-router";
 import {
   Archive,
   CheckCircle2,
+  Clock,
+  FileSearch,
   FolderOpen,
   FolderPlus,
   HardDrive,
@@ -22,6 +24,7 @@ import PageHeader from "@/components/layout/PageHeader.vue";
 import NoteEditorPanel from "@/components/notes/NoteEditorPanel.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
 import InstallationRemovalDialog from "@/components/version/InstallationRemovalDialog.vue";
+import PlaySessionPanel from "@/components/version/PlaySessionPanel.vue";
 import VersionEditDialog from "@/components/version/VersionEditDialog.vue";
 import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
 import {
@@ -30,6 +33,10 @@ import {
   revealPath,
   type Project,
 } from "@/lib/capture-api";
+import {
+  formatPlayDuration,
+  formatPlayDurationShort,
+} from "@/lib/play-session-api";
 import { toast } from "@/lib/toast";
 import {
   dialogueSourceLabel,
@@ -61,6 +68,7 @@ const editDialogOpen = ref(false);
 const editTarget = ref<ProjectVersion | null>(null);
 const removalDialogOpen = ref(false);
 const removalTarget = ref<ProjectVersionInstallationView | null>(null);
+const scanningInstallationId = ref<string | null>(null);
 
 let loadRequest = 0;
 
@@ -305,6 +313,34 @@ async function revealDirectory(path: string) {
   }
 }
 
+async function scanInstallationMetrics(entry: ProjectVersionInstallationView) {
+  if (!projectId.value || scanningInstallationId.value) return;
+  scanningInstallationId.value = entry.installation.id;
+  try {
+    const result = await versionApi.scanInstallationStaticMetrics({
+      projectId: projectId.value,
+      installationId: entry.installation.id,
+    });
+    if (result.message) {
+      toast.info(result.message);
+    } else if (result.dialogueCount !== null) {
+      const sourceText = result.dialogueCountSource === "bridge" ? "Bridge 实测" : "静态估算";
+      toast.success(
+        `已采集指标：${result.scriptVersion ? `脚本 ${result.scriptVersion} · ` : ""}${result.dialogueCount.toLocaleString()} 句对话（${sourceText}）`,
+      );
+    } else if (result.scriptVersion) {
+      toast.success(`已读取脚本版本：${result.scriptVersion}`);
+    } else {
+      toast.info("未在明文脚本中识别到版本号或对话块；如脚本已打包 .rpa，可通过 Ren'Py 插件启动一次游戏采集。");
+    }
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    scanningInstallationId.value = null;
+  }
+}
+
 watch(projectId, () => void loadOverview());
 onMounted(() => void initialize());
 </script>
@@ -314,7 +350,7 @@ onMounted(() => void initialize());
     <PageHeader
       eyebrow="游玩档案与复盘"
       title="版本"
-      description="按游戏发行版本管理截图归属、归档体积、双层 Markdown 随记与安装目录安全移除；后续游玩时长与外部连接器将直接汇入此页。"
+      description="按游戏发行版本管理截图归属、归档体积、游玩时长与挂机扣减、双层 Markdown 随记及安装目录安全移除。"
     >
       <template #actions>
         <div class="versions-header-actions">
@@ -373,6 +409,14 @@ onMounted(() => void initialize());
           <span class="metric-sub">来自数据库已记录归档规格（零扫盘）</span>
         </article>
         <article class="metric-tile">
+          <span class="metric-label"><Clock :size="14" />有效游玩时长</span>
+          <strong class="metric-value">{{ formatPlayDuration(overview.totalEffectivePlaySeconds) }}</strong>
+          <span class="metric-sub">
+            <template v-if="overview.activePlaySessionId">正在计时中 · </template>
+            已扣挂机 {{ formatPlayDuration(overview.totalIdleDeductionSeconds) }}
+          </span>
+        </article>
+        <article class="metric-tile">
           <span class="metric-label"><FolderOpen :size="14" />本机安装目录</span>
           <strong class="metric-value">{{ presentInstallations.length }}</strong>
           <span class="metric-sub">已移除历史安装：{{ removedInstallations.length }} 个</span>
@@ -423,6 +467,9 @@ onMounted(() => void initialize());
               <span>{{ formatArchiveBytes(entry.archivedBytes) }}</span>
             </div>
             <div class="version-card-sub">
+              <span v-if="entry.totalEffectivePlaySeconds > 0 || entry.activePlaySessionId">
+                {{ entry.activePlaySessionId ? "计时中 · " : "" }}游玩 {{ formatPlayDurationShort(entry.totalEffectivePlaySeconds) }}
+              </span>
               <span v-if="entry.version.scriptVersion">
                 脚本 {{ entry.version.scriptVersion }}
               </span>
@@ -551,6 +598,23 @@ onMounted(() => void initialize());
             <section class="detail-card">
               <div class="detail-card-head">
                 <div>
+                  <h3>游玩时长与挂机扣减</h3>
+                  <p class="card-desc">
+                    通过 Scene Vault 启动游戏时按进程树自动追踪时长（关闭本应用绝不关闭游戏），支持手动扣减挂机时间或补录历史时长。
+                  </p>
+                </div>
+              </div>
+              <PlaySessionPanel
+                :project-id="projectId"
+                :project-version-id="selectedSummary.version.id"
+                :versions="versionList"
+                @changed="loadOverview"
+              />
+            </section>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
                   <h3>关联本机安装目录</h3>
                   <p class="card-desc">
                     同一版本可关联多份安装；更换或移除旧版目录前可先做安全预检，绝不改写历史截图归属。
@@ -600,12 +664,29 @@ onMounted(() => void initialize());
                       <span v-if="entry.bridgeVersion" class="version-pill muted">
                         Bridge {{ entry.bridgeVersion }}
                       </span>
+                      <span v-if="entry.detectedScriptVersion" class="version-pill muted">
+                        脚本 {{ entry.detectedScriptVersion }}
+                      </span>
+                      <span v-if="entry.detectedDialogueCount !== null" class="version-pill muted">
+                        {{ entry.detectedDialogueCount.toLocaleString() }} 句（{{ dialogueSourceLabel(entry.detectedDialogueSource) }}）
+                      </span>
                     </div>
                     <span class="install-path" :title="entry.installation.installDirectory">
                       {{ entry.installation.installDirectory }}
                     </span>
                   </div>
                   <div v-if="entry.installation.status === 'present'" class="install-actions">
+                    <button
+                      v-if="entry.directoryExists"
+                      type="button"
+                      class="secondary-action"
+                      :disabled="busy || scanningInstallationId === entry.installation.id"
+                      title="读取 Bridge 实测指标，或扫描明文 .rpy 估算对话块数"
+                      @click="scanInstallationMetrics(entry)"
+                    >
+                      <FileSearch :size="14" />
+                      {{ scanningInstallationId === entry.installation.id ? "采集中…" : "采集指标" }}
+                    </button>
                     <button
                       v-if="entry.directoryExists"
                       type="button"
@@ -689,7 +770,7 @@ onMounted(() => void initialize());
             <div class="roadmap-note">
               <Sparkles :size="15" />
               <span>
-                后续切片将在此页继续补齐：进程树游玩时长与挂机扣减（S1-3）、以及外部连接器脱敏推送（S2）。
+                下一切片（S2）将在此页补齐可选外部连接器：作品绑定、脱敏推送预览与幂等同步。
               </span>
             </div>
           </template>
@@ -763,10 +844,27 @@ onMounted(() => void initialize());
                         {{ entry.versionLabel }}
                       </span>
                       <span v-else class="version-pill muted">未绑版本</span>
+                      <span v-if="entry.detectedScriptVersion" class="version-pill muted">
+                        脚本 {{ entry.detectedScriptVersion }}
+                      </span>
+                      <span v-if="entry.detectedDialogueCount !== null" class="version-pill muted">
+                        {{ entry.detectedDialogueCount.toLocaleString() }} 句（{{ dialogueSourceLabel(entry.detectedDialogueSource) }}）
+                      </span>
                     </div>
                     <span class="install-path">{{ entry.installation.installDirectory }}</span>
                   </div>
                   <div v-if="entry.installation.status === 'present'" class="install-actions">
+                    <button
+                      v-if="entry.directoryExists"
+                      type="button"
+                      class="secondary-action"
+                      :disabled="busy || scanningInstallationId === entry.installation.id"
+                      title="读取 Bridge 实测指标，或扫描明文 .rpy 估算对话块数"
+                      @click="scanInstallationMetrics(entry)"
+                    >
+                      <FileSearch :size="14" />
+                      {{ scanningInstallationId === entry.installation.id ? "采集中…" : "采集指标" }}
+                    </button>
                     <select
                       class="bind-select"
                       :value="entry.installation.projectVersionId ?? ''"
@@ -802,6 +900,23 @@ onMounted(() => void initialize());
               <p v-else class="empty-inline">
                 该项目暂无已登记的安装目录。
               </p>
+            </section>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
+                  <h3>未归属版本的游玩记录（{{ overview.unassignedPlaySessionCount }}）</h3>
+                  <p class="card-desc">
+                    尚未绑定版本的游玩记录会汇总在此，可直接扣减挂机或一键归属到指定版本。
+                  </p>
+                </div>
+              </div>
+              <PlaySessionPanel
+                :project-id="projectId"
+                unassigned-only
+                :versions="versionList"
+                @changed="loadOverview"
+              />
             </section>
 
             <section class="detail-card">
@@ -879,7 +994,7 @@ onMounted(() => void initialize());
 
 .versions-summary-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
 }
 

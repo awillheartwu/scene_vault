@@ -54,6 +54,11 @@ export interface ProjectVersionSummary {
   archivedBytesKnownCount: number;
   installationCount: number;
   presentInstallationCount: number;
+  playSessionCount: number;
+  totalRawPlaySeconds: number;
+  totalIdleDeductionSeconds: number;
+  totalEffectivePlaySeconds: number;
+  activePlaySessionId: string | null;
 }
 
 export interface ProjectVersionInstallation {
@@ -65,6 +70,10 @@ export interface ProjectVersionInstallation {
   engineIntegrationId: string | null;
   status: InstallationStatus;
   removedAt: string | null;
+  detectedScriptVersion: string | null;
+  detectedDialogueCount: number | null;
+  detectedDialogueSource: "bridge" | "static_estimate" | null;
+  metricsDetectedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -76,6 +85,10 @@ export interface ProjectVersionInstallationView {
   engineVersion: string | null;
   bridgeVersion: string | null;
   versionLabel: string | null;
+  detectedScriptVersion: string | null;
+  detectedDialogueCount: number | null;
+  detectedDialogueSource: "bridge" | "static_estimate" | null;
+  metricsDetectedAt: string | null;
 }
 
 export interface ProjectVersionOverview {
@@ -87,6 +100,12 @@ export interface ProjectVersionOverview {
   unassignedCaptureCount: number;
   unassignedArchivedCaptureCount: number;
   unassignedArchivedBytes: number;
+  totalRawPlaySeconds: number;
+  totalIdleDeductionSeconds: number;
+  totalEffectivePlaySeconds: number;
+  unassignedPlaySessionCount: number;
+  unassignedEffectivePlaySeconds: number;
+  activePlaySessionId: string | null;
   versions: ProjectVersionSummary[];
   installations: ProjectVersionInstallationView[];
 }
@@ -174,6 +193,23 @@ export interface VersionLabelSuggestion {
   scriptCandidate: string | null;
 }
 
+export interface ScanInstallationMetricsInput {
+  projectId: string;
+  installationId: string;
+  forceStatic?: boolean;
+}
+
+export interface InstallationMetricsResult {
+  installationId: string;
+  projectVersionId: string | null;
+  scriptVersion: string | null;
+  dialogueCount: number | null;
+  dialogueCountSource: "bridge" | "static_estimate" | null;
+  rpaArchivePresent: boolean;
+  scannedRpyFiles: number;
+  message: string | null;
+}
+
 export const versionApi = {
   getOverview: (projectId: string) =>
     invoke<ProjectVersionOverview>("get_project_version_overview", {
@@ -235,6 +271,15 @@ export const versionApi = {
       input: {
         directoryName: input.directoryName ?? null,
         scriptVersion: input.scriptVersion ?? null,
+      },
+    }),
+
+  scanInstallationStaticMetrics: (input: ScanInstallationMetricsInput) =>
+    invoke<InstallationMetricsResult>("scan_installation_static_metrics", {
+      input: {
+        projectId: input.projectId,
+        installationId: input.installationId,
+        forceStatic: input.forceStatic ?? false,
       },
     }),
 };

@@ -1472,12 +1472,18 @@ export const engineApi = {
   }) => invoke<CapturePolicyView>("set_project_capture_policy", { input }),
   listProjectGames: (projectId: string) =>
     invoke<ProjectGameLaunchOption[]>("list_project_games", { input: { projectId } }),
-  launchGame: (projectId: string, integrationId?: string, executable?: string) =>
+  launchGame: (
+    projectId: string,
+    integrationId?: string,
+    executable?: string,
+    projectVersionId?: string | null,
+  ) =>
     invoke<ProjectGameLaunchOption>("launch_project_game", {
       input: {
         projectId,
         ...(integrationId ? { integrationId } : {}),
         ...(executable ? { executable } : {}),
+        ...(projectVersionId ? { projectVersionId } : {}),
       },
     }),
 };

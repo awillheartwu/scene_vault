@@ -839,8 +839,9 @@ async function startProjectGame(project: string, option: ProjectGameLaunchOption
       project,
       option.integrationId,
       option.executable,
+      activeVersionId.value,
     );
-    toast.success(`已启动游戏：${launched.gameName}`);
+    toast.success(`已启动游戏：${launched.gameName}（已自动开始记录游玩时长）`);
     gameLaunchOpen.value = false;
   } catch (error) {
     toast.error(normalizeError(error));
@@ -1861,7 +1862,7 @@ onBeforeUnmount(() => {
               @contextmenu="onItemContext($event, item)"
             >
               <button class="capture-card-select" type="button" :aria-label="`查看 ${pathFileName(item.sourcePath)}`">
-              <div class="thumb-image"><CaptureThumbnail :item="item" /></div>
+              <div class="thumb-image"><CaptureThumbnail :item="item" variant="destination" fallback-variant="source" /></div>
               <div class="thumb-status" :data-status="item.status">
                 <span class="status-dot" />{{ captureStatusLabel(item.status, item.failureStage) }}
               </div>
@@ -2317,6 +2318,12 @@ onBeforeUnmount(() => {
   border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
   background: color-mix(in srgb, var(--warn) 8%, transparent);
   color: var(--warn);
+}
+
+.stage-heading .file-state-chip[data-state="archived_only"] {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--muted) 70%, transparent);
+  color: var(--muted-foreground);
 }
 
 .preview-unavailable {

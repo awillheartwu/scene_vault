@@ -468,7 +468,7 @@ onBeforeUnmount(() => {
           >
             <input v-if="resetSelecting" class="history-selection" :disabled="entry.classification === 'unclassified'" v-model="resetSelectedIds" type="checkbox" :value="entry.id" :aria-label="`勾选重置 ${pathFileName(entry.sourcePath)}`" @click.stop @keydown.stop />
             <button type="button" class="history-row-select" :aria-label="`查看 ${pathFileName(entry.sourcePath)}`">
-            <div class="history-thumb"><CaptureThumbnail :item="entry" /></div>
+            <div class="history-thumb"><CaptureThumbnail :item="entry" variant="destination" fallback-variant="source" /></div>
             <div class="history-main">
               <strong>{{ pathFileName(entry.sourcePath) }}</strong>
               <span>
@@ -513,6 +513,7 @@ onBeforeUnmount(() => {
               <CaptureThumbnail
                 :item="selected"
                 :variant="selected.destinationPath ? 'destination' : 'source'"
+                :fallback-variant="selected.destinationPath ? 'source' : undefined"
                 size="full"
               />
             </div>
@@ -734,6 +735,13 @@ onBeforeUnmount(() => {
   border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
   background: color-mix(in srgb, var(--warn) 8%, transparent);
   color: var(--warn);
+}
+
+.history-row .file-state-chip[data-state="archived_only"],
+.file-issue-row dd[data-state="archived_only"] {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--muted) 70%, transparent);
+  color: var(--muted-foreground);
 }
 
 .file-issue-row dd {

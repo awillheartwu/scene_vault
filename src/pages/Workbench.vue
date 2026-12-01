@@ -1125,7 +1125,7 @@ watch(view, async () => {
   await loadItems();
 });
 watch(selectedItemId, () => {
-  previewVariant.value = "source";
+  previewVariant.value = selectedItem.value?.destinationPath ? "destination" : "source";
 });
 
 function onItemPageChange(page: number) {
@@ -1558,7 +1558,11 @@ onBeforeUnmount(() => {
             @contextmenu="onItemContext($event, item)"
           >
             <span class="workbench-cell-thumb">
-              <CaptureThumbnail :item="item" :variant="item.destinationPath ? 'destination' : 'source'" />
+              <CaptureThumbnail
+                :item="item"
+                variant="destination"
+                fallback-variant="source"
+              />
             </span>
             <span class="workbench-cell-meta">
               <span class="workbench-cell-name" :title="item.sourcePath">{{ pathFileName(item.sourcePath) }}</span>
@@ -1652,6 +1656,7 @@ onBeforeUnmount(() => {
               <CaptureThumbnail
                 :item="selectedItem"
                 :variant="previewVariant"
+                :fallback-variant="previewVariant === 'destination' ? 'source' : undefined"
                 size="full"
               />
             </div>
@@ -2028,6 +2033,12 @@ onBeforeUnmount(() => {
   color: var(--warn);
 }
 
+.workbench-cell-meta .file-state-chip[data-state="archived_only"] {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--muted) 70%, transparent);
+  color: var(--muted-foreground);
+}
+
 .workbench-cell.reset-selected {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
@@ -2050,6 +2061,12 @@ onBeforeUnmount(() => {
   border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
   background: color-mix(in srgb, var(--warn) 8%, transparent);
   color: var(--warn);
+}
+
+.file-issue-row dd[data-state="archived_only"] {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--muted) 70%, transparent);
+  color: var(--muted-foreground);
 }
 
 .path-button:disabled {

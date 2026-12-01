@@ -3,14 +3,14 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vu
 import { ImageOff } from "@lucide/vue";
 import { captureApi, pathMimeType, type CaptureItem } from "@/lib/capture-api";
 import { subscribeCaptureImageUpdates } from "@/lib/capture-image-updates";
-import { captureVariantReadReason } from "./capture-file-state";
+import { captureVariantReadReason, type CaptureFileVariant } from "./capture-file-state";
 import { reportImageLoadTiming } from "@/lib/image-performance";
 
 const props = withDefaults(defineProps<{
   item: CaptureItem;
-  variant?: "source" | "annotated" | "avatar" | "destination";
+  variant?: CaptureFileVariant;
   /** Tries this variant when the primary one cannot be read (e.g. no avatar). */
-  fallbackVariant?: "source" | "annotated" | "avatar" | "destination";
+  fallbackVariant?: CaptureFileVariant;
   /** "thumb" loads the cached 320px JPEG; "full" reads the original file. */
   size?: "thumb" | "full" | "auto";
   /** In auto mode, switch to the original once the rendered width exceeds this value. */
@@ -46,7 +46,10 @@ watch(() => props.item.id, (id) => {
     eventItem.value = item;
   });
 }, { immediate: true });
+
 let requestVersion = 0;
+let activeVariants: CaptureFileVariant[] = [];
+let activeVariantIndex = -1;
 let imageTiming: {
   captureItemId: string;
   variant: string;
@@ -55,6 +58,19 @@ let imageTiming: {
   published: number;
   metrics: Record<string, number>;
 } | null = null;
+
+function variantMimeType(item: CaptureItem, variant: CaptureFileVariant): string {
+  if (variant === "destination") {
+    return pathMimeType(item.destinationPath || item.sourcePath);
+  }
+  if (variant === "annotated") {
+    return pathMimeType(item.annotatedPath || item.sourcePath);
+  }
+  if (variant === "avatar") {
+    return pathMimeType(item.avatarPath || item.destinationAvatarPath || item.sourcePath);
+  }
+  return pathMimeType(item.sourcePath);
+}
 
 function finishImageTiming(outcome: "ok" | "failed" | "cancelled") {
   const timing = imageTiming;
@@ -71,7 +87,16 @@ function onImageLoad(event: Event) {
 }
 
 function onImageError(event: Event) {
-  if ((event.target as HTMLImageElement).src === url.value) finishImageTiming("failed");
+  if ((event.target as HTMLImageElement).src !== url.value) return;
+  const failedUrl = url.value;
+  url.value = null;
+  if (failedUrl) URL.revokeObjectURL(failedUrl);
+  const nextIndex = activeVariantIndex + 1;
+  if (nextIndex < activeVariants.length) {
+    void loadFromVariantIndex(requestVersion, nextIndex);
+    return;
+  }
+  finishImageTiming("failed");
 }
 
 function resolvedSize(): "thumb" | "full" {
@@ -83,12 +108,10 @@ function updateAutomaticSize(width: number) {
   automaticSize.value = width > props.fullWidthThreshold ? "full" : "thumb";
 }
 
-async function loadImage() {
-  finishImageTiming("cancelled");
-  const version = ++requestVersion;
+async function loadFromVariantIndex(version: number, startIndex: number) {
   const imageSize = resolvedSize();
   const item = imageItem.value;
-  const timing = {
+  const timing = imageTiming ?? {
     captureItemId: item.id,
     variant: props.variant,
     kind: imageSize,
@@ -97,17 +120,16 @@ async function loadImage() {
     metrics: {} as Record<string, number>,
   };
   imageTiming = timing;
-  if (url.value) URL.revokeObjectURL(url.value);
-  url.value = null;
-  const variants = props.fallbackVariant
-    ? [props.variant, props.fallbackVariant]
-    : [props.variant];
-  for (const variant of variants) {
+
+  for (let index = startIndex; index < activeVariants.length; index += 1) {
+    const variant = activeVariants[index];
     // Known-missing, replaced or unreachable files must not trigger pointless
     // image reads; the backend state is authoritative when present.
     if (captureVariantReadReason(item, variant)) continue;
+    activeVariantIndex = index;
     timing.variant = variant;
-    timing.kind = imageSize;
+    let loadedKind: "thumb" | "full" = imageSize;
+    timing.kind = loadedKind;
     try {
       let bytes: ArrayBuffer;
       const readStarted = performance.now();
@@ -119,6 +141,7 @@ async function loadImage() {
         } catch (error) {
           if (version !== requestVersion) return;
           if (imageSize === "full") throw error;
+          loadedKind = "full";
           timing.kind = "full";
           bytes = await captureApi.readImage(item.id, variant);
         }
@@ -129,8 +152,8 @@ async function loadImage() {
       const blobStarted = performance.now();
       const nextUrl = URL.createObjectURL(
         new Blob([bytes], {
-          type: imageSize === "full"
-            ? pathMimeType(item.sourcePath)
+          type: loadedKind === "full"
+            ? variantMimeType(item, variant)
             : "image/jpeg",
         }),
       );
@@ -148,6 +171,29 @@ async function loadImage() {
     }
   }
   if (version === requestVersion) finishImageTiming("failed");
+}
+
+async function loadImage() {
+  finishImageTiming("cancelled");
+  const version = ++requestVersion;
+  const imageSize = resolvedSize();
+  const item = imageItem.value;
+  imageTiming = {
+    captureItemId: item.id,
+    variant: props.variant,
+    kind: imageSize,
+    started: performance.now(),
+    published: 0,
+    metrics: {},
+  };
+  if (url.value) URL.revokeObjectURL(url.value);
+  url.value = null;
+  activeVariants =
+    props.fallbackVariant && props.fallbackVariant !== props.variant
+      ? [props.variant, props.fallbackVariant]
+      : [props.variant];
+  activeVariantIndex = -1;
+  await loadFromVariantIndex(version, 0);
 }
 
 function requestImage() {
@@ -181,7 +227,7 @@ onMounted(() => {
 });
 // Business updates and duplicate events do not change the actual picture.
 // Compare only the file identity/readability of the requested variants.
-function variantKey(item: CaptureItem, variant: "source" | "annotated" | "avatar" | "destination") {
+function variantKey(item: CaptureItem, variant: CaptureFileVariant) {
   const readable = captureVariantReadReason(item, variant);
   if (variant === "source") {
     return [variant, item.sourcePath, item.fileSize, item.modifiedAtMs, item.contentHash, readable];
