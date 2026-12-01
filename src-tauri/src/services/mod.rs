@@ -56,3 +56,7 @@ pub mod version_label;
 
 pub mod install_metrics_service;
 pub mod play_session_service;
+
+pub mod credential_store_service;
+
+pub mod external_connector_service;

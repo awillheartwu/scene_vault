@@ -372,6 +372,16 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::external_connector::list_external_connector_profiles,
+            commands::external_connector::upsert_external_connector_profile,
+            commands::external_connector::delete_external_connector_profile,
+            commands::external_connector::test_external_connector_profile,
+            commands::external_connector::get_project_external_sync_overview,
+            commands::external_connector::match_external_work,
+            commands::external_connector::bind_project_external_work,
+            commands::external_connector::unbind_project_external_work,
+            commands::external_connector::preview_external_version_push,
+            commands::external_connector::push_external_version,
             commands::version::suggest_project_version_label,
             commands::version::get_project_version_overview,
             commands::version::create_project_version,
