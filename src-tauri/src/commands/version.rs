@@ -89,6 +89,14 @@ pub fn suggest_project_version_label(input: SuggestVersionLabelInput) -> Version
 }
 
 #[tauri::command]
+pub async fn assign_unassigned_captures_version(
+    state: State<'_, AppState>,
+    input: AssignUnassignedCapturesInput,
+) -> Result<u64, AppError> {
+    project_version_service::assign_unassigned_captures(&state.pool, input).await
+}
+
+#[tauri::command]
 pub async fn scan_installation_static_metrics(
     state: State<'_, AppState>,
     input: ScanInstallationMetricsInput,

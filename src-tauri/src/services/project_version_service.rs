@@ -133,6 +133,23 @@ async fn clear_active(connection: &mut SqliteConnection, project_id: &str) -> Re
     Ok(())
 }
 
+pub async fn assign_unassigned_captures(
+    pool: &SqlitePool,
+    input: AssignUnassignedCapturesInput,
+) -> Result<u64, AppError> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    require_project(&mut transaction, &input.project_id).await?;
+    let version_id = input.project_version_id.trim();
+    if version_id.is_empty() {
+        return Err(AppError::Validation("版本不能为空".into()));
+    }
+    require_version(&mut transaction, &input.project_id, version_id).await?;
+    let result = sqlx::query("UPDATE capture_items SET project_version_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND project_version_id IS NULL")
+        .bind(version_id).bind(&input.project_id).execute(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn set_active_version(
     pool: &SqlitePool,
     input: SetActiveProjectVersionInput,

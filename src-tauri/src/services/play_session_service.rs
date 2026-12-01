@@ -18,6 +18,8 @@ use super::{install_metrics_service, log_service, project_version_service};
 #[path = "play_session_process.rs"]
 mod process;
 
+const AUTO_IDLE_THRESHOLD_SECS: u64 = 300;
+
 static TRACKERS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
 
 fn trackers() -> &'static Mutex<HashMap<String, watch::Sender<bool>>> {
@@ -74,7 +76,7 @@ pub async fn update_idle(
 ) -> Result<PlaySession, AppError> {
     get(pool, &input.project_id, &input.session_id).await?;
     // Validate and update in one statement: checkpoints can advance concurrently.
-    let row: PlaySession = sqlx::query_as("UPDATE play_sessions SET idle_deduction_seconds = ?, effective_duration_seconds = raw_duration_seconds - ?, note = CASE WHEN ? THEN ? ELSE note END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? AND ? BETWEEN 0 AND raw_duration_seconds RETURNING *")
+    let row: PlaySession = sqlx::query_as("UPDATE play_sessions SET idle_manually_edited = 1, idle_deduction_seconds = ?, effective_duration_seconds = raw_duration_seconds - ?, note = CASE WHEN ? THEN ? ELSE note END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? AND ? BETWEEN 0 AND raw_duration_seconds RETURNING *")
         .bind(input.idle_deduction_seconds).bind(input.idle_deduction_seconds).bind(input.note.is_some()).bind(input.note.flatten())
         .bind(input.project_id).bind(input.session_id).bind(input.idle_deduction_seconds)
         .fetch_optional(pool).await?.ok_or_else(|| AppError::Validation("挂机扣减秒数必须在 0 与原始游玩秒数之间".into()))?;
@@ -117,7 +119,7 @@ pub async fn create_manual(
     let ended = started
         .checked_add_signed(duration)
         .ok_or_else(|| AppError::Validation("游玩时间超出有效范围".into()))?;
-    let row = sqlx::query_as("INSERT INTO play_sessions (id, project_id, project_version_id, started_at, ended_at, checkpoint_at, raw_duration_seconds, idle_deduction_seconds, effective_duration_seconds, source, tracking_mode, status, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', 'completed', ?) RETURNING *")
+    let row = sqlx::query_as("INSERT INTO play_sessions (id, project_id, project_version_id, started_at, ended_at, checkpoint_at, raw_duration_seconds, idle_deduction_seconds, effective_duration_seconds, source, tracking_mode, status, idle_manually_edited, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', 'completed', 1, ?) RETURNING *")
         .bind(Uuid::new_v4().to_string()).bind(input.project_id).bind(input.project_version_id)
         .bind(timestamp(started)).bind(timestamp(ended)).bind(timestamp(ended))
         .bind(input.duration_seconds).bind(input.idle_deduction_seconds).bind(input.duration_seconds - input.idle_deduction_seconds)
@@ -145,13 +147,32 @@ async fn checkpoint(
     pool: &SqlitePool,
     id: &str,
     raw: i64,
+    auto_idle: i64,
     completed: bool,
 ) -> Result<Option<PlaySession>, AppError> {
-    // MAX preserves any already persisted time; idle edits are never copied from memory.
+    // Preserve persisted time and adopt automatic idle only until a manual edit.
     let now = timestamp(Utc::now());
-    Ok(sqlx::query_as("UPDATE play_sessions SET raw_duration_seconds = MAX(raw_duration_seconds, ?), idle_deduction_seconds = MIN(idle_deduction_seconds, MAX(raw_duration_seconds, ?)), effective_duration_seconds = MAX(0, MAX(raw_duration_seconds, ?) - idle_deduction_seconds), checkpoint_at = ?, ended_at = CASE WHEN ? THEN ? ELSE ended_at END, status = CASE WHEN ? THEN 'completed' ELSE status END, updated_at = ? WHERE id = ? AND status = 'running' RETURNING *")
-        .bind(raw).bind(raw).bind(raw).bind(&now)
-        .bind(completed).bind(&now).bind(completed).bind(&now)
+    let auto_idle_clamped = auto_idle.clamp(0, raw.max(0));
+    Ok(sqlx::query_as("UPDATE play_sessions
+        SET raw_duration_seconds = MAX(raw_duration_seconds, ?1),
+            auto_idle_seconds = MIN(MAX(raw_duration_seconds, ?1), MAX(auto_idle_seconds, ?2)),
+            idle_deduction_seconds = CASE
+                WHEN idle_manually_edited = 0 THEN MIN(MAX(raw_duration_seconds, ?1), MAX(auto_idle_seconds, ?2))
+                ELSE MIN(idle_deduction_seconds, MAX(raw_duration_seconds, ?1))
+            END,
+            effective_duration_seconds = MAX(
+                0,
+                MAX(raw_duration_seconds, ?1) - CASE
+                    WHEN idle_manually_edited = 0 THEN MIN(MAX(raw_duration_seconds, ?1), MAX(auto_idle_seconds, ?2))
+                    ELSE MIN(idle_deduction_seconds, MAX(raw_duration_seconds, ?1))
+                END
+            ),
+            checkpoint_at = ?3,
+            ended_at = CASE WHEN ?4 THEN ?3 ELSE ended_at END,
+            status = CASE WHEN ?4 THEN 'completed' ELSE status END,
+            updated_at = ?3
+        WHERE id = ?5 AND status = 'running' RETURNING *")
+        .bind(raw).bind(auto_idle_clamped).bind(&now).bind(completed)
         .bind(id).fetch_optional(pool).await?)
 }
 
@@ -177,7 +198,15 @@ pub async fn stop_tracking(
         // The receiver is dropped only after final persistence and metrics ingestion.
         sender.closed().await;
     }
-    if let Some(row) = checkpoint(pool, &old.id, old.raw_duration_seconds, true).await? {
+    if let Some(row) = checkpoint(
+        pool,
+        &old.id,
+        old.raw_duration_seconds,
+        old.auto_idle_seconds,
+        true,
+    )
+    .await?
+    {
         ingest_at_end(pool, &row.project_id).await;
     }
     let row = get(pool, &input.project_id, &input.session_id).await?;
@@ -239,6 +268,9 @@ pub async fn spawn_and_track(
         let mut last_wall = now;
         let mut last_checkpoint = started_mono;
         let mut elapsed = Duration::ZERO;
+        let mut inactive_streak = Duration::ZERO;
+        let mut in_idle = false;
+        let mut auto_idle = Duration::ZERO;
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {},
@@ -263,6 +295,9 @@ pub async fn spawn_and_track(
             let wall_delta = (now_wall - last_wall).num_seconds().max(0);
             if wall_delta - mono_delta > 60 || mono_delta > 120 {
                 elapsed += Duration::from_secs(step.as_secs().min(5));
+                // A sleep gap is unknown activity: do not bridge idle streaks across it.
+                inactive_streak = Duration::ZERO;
+                in_idle = false;
                 log_service::record_event(crate::models::diagnostics::LogRecord {
                     level: crate::models::diagnostics::LogLevel::Warn,
                     module: "play_session".into(),
@@ -272,6 +307,26 @@ pub async fn spawn_and_track(
                 });
             } else {
                 elapsed += step;
+                if let Some(sample) = process.sample_activity() {
+                    if sample.system_idle_ms < 5_000 && sample.game_in_foreground {
+                        inactive_streak = Duration::ZERO;
+                        in_idle = false;
+                    } else {
+                        inactive_streak += step;
+                        if !in_idle
+                            && inactive_streak >= Duration::from_secs(AUTO_IDLE_THRESHOLD_SECS)
+                        {
+                            in_idle = true;
+                            auto_idle = (auto_idle + inactive_streak).min(elapsed);
+                        } else if in_idle {
+                            auto_idle = (auto_idle + step).min(elapsed);
+                        }
+                    }
+                } else {
+                    // Failed/unsupported sampling must never imply inactivity.
+                    inactive_streak = Duration::ZERO;
+                    in_idle = false;
+                }
             }
             last_mono = now_mono;
             last_wall = now_wall;
@@ -279,7 +334,15 @@ pub async fn spawn_and_track(
                 // Freeze the final elapsed value while retrying persistence.
                 // A transient busy/IO error must not leave an orphan running row.
                 while !pool.is_closed() {
-                    match checkpoint(&pool, &session_id, elapsed.as_secs() as i64, true).await {
+                    match checkpoint(
+                        &pool,
+                        &session_id,
+                        elapsed.as_secs() as i64,
+                        auto_idle.as_secs() as i64,
+                        true,
+                    )
+                    .await
+                    {
                         Ok(updated) => {
                             ingest_at_end(&pool, &project_id).await;
                             if let Some(updated) = updated {
@@ -296,7 +359,15 @@ pub async fn spawn_and_track(
                 break;
             }
             if now_mono.duration_since(last_checkpoint) >= Duration::from_secs(15) {
-                match checkpoint(&pool, &session_id, elapsed.as_secs() as i64, false).await {
+                match checkpoint(
+                    &pool,
+                    &session_id,
+                    elapsed.as_secs() as i64,
+                    auto_idle.as_secs() as i64,
+                    false,
+                )
+                .await
+                {
                     Ok(Some(updated)) => emit(app.as_ref(), &updated),
                     Ok(None) => break,
                     Err(error) => log_service::warn("play_session.checkpoint", error.to_string()),

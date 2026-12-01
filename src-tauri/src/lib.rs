@@ -384,6 +384,7 @@ pub fn run() {
             commands::external_connector::push_external_version,
             commands::version::suggest_project_version_label,
             commands::version::get_project_version_overview,
+            commands::version::assign_unassigned_captures_version,
             commands::version::create_project_version,
             commands::version::update_project_version,
             commands::version::set_active_project_version,

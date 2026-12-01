@@ -377,9 +377,16 @@ pub async fn candidates(
     if selected.as_ref().is_some_and(|ids| ids.len() > MAX_ITEMS) {
         return Err(conflict("reset selection exceeds 2000 items"));
     }
+    let unassigned_only = input.unassigned_version_only == Some(true);
+    let version_id = input
+        .project_version_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !unassigned_only);
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM capture_items WHERE project_id = ? AND classification != 'unclassified'
          AND (? IS NULL OR session_id = ?) AND (? IS NULL OR character_id = ?)
+         AND (? = 0 OR project_version_id IS NULL) AND (? IS NULL OR project_version_id = ?)
          AND (? IS NULL OR status = ?) AND (? OR classification != 'private') ORDER BY id",
     )
     .bind(&input.project_id)
@@ -387,6 +394,9 @@ pub async fn candidates(
     .bind(&input.session_id)
     .bind(&input.character_id)
     .bind(&input.character_id)
+    .bind(unassigned_only)
+    .bind(version_id)
+    .bind(version_id)
     .bind(&input.status)
     .bind(&input.status)
     .bind(selected.is_some() || input.include_private.unwrap_or(false))

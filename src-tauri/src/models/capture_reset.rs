@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct ResetPreviewInput {
     pub project_id: String,
+    #[serde(default)]
+    pub project_version_id: Option<String>,
+    #[serde(default)]
+    pub unassigned_version_only: Option<bool>,
     pub capture_item_ids: Option<Vec<String>>,
     pub session_id: Option<String>,
     pub character_id: Option<String>,

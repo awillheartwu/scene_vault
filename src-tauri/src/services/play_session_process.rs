@@ -2,6 +2,11 @@
 //! Dropping tracking handles must never terminate a user's game.
 use std::path::Path;
 
+pub struct ActivitySample {
+    pub system_idle_ms: u32,
+    pub game_in_foreground: bool,
+}
+
 #[cfg(not(windows))]
 pub use portable::TrackedGame;
 #[cfg(windows)]
@@ -33,6 +38,9 @@ mod portable {
         }
         pub fn mode(&self) -> &'static str {
             "child_wait"
+        }
+        pub fn sample_activity(&mut self) -> Option<ActivitySample> {
+            None
         }
         pub fn is_alive(&mut self) -> std::io::Result<bool> {
             match self.child.as_mut() {
@@ -108,8 +116,20 @@ mod windows {
         security_descriptor: *mut c_void,
         inherit_handle: i32,
     }
+    #[repr(C)]
+    struct LastInputInfo {
+        cb_size: u32,
+        dw_time: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
+    }
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetTickCount() -> u32;
         fn CreateProcessW(
             application: *const u16,
             command_line: *mut u16,
@@ -276,9 +296,41 @@ mod windows {
         }
         pub fn is_alive(&mut self) -> io::Result<bool> {
             if let Some(job) = &self.job {
-                return job_alive(job.0);
+                return Ok(!job_pids(job.0)?.is_empty());
             }
             self.tree_alive()
+        }
+        pub fn sample_activity(&mut self) -> Option<ActivitySample> {
+            let mut info = LastInputInfo {
+                cb_size: size_of::<LastInputInfo>() as u32,
+                dw_time: 0,
+            };
+            if unsafe { GetLastInputInfo(&mut info) } == 0 {
+                return None;
+            }
+            let system_idle_ms = unsafe { GetTickCount() }.wrapping_sub(info.dw_time);
+            let window = unsafe { GetForegroundWindow() };
+            let mut fg_pid = 0;
+            if !window.is_null() && unsafe { GetWindowThreadProcessId(window, &mut fg_pid) } == 0 {
+                return None;
+            }
+            let game_in_foreground = if let Some(job) = &self.job {
+                fg_pid != 0 && job_pids(job.0).ok()?.contains(&fg_pid)
+            } else {
+                self.tree_alive().ok()?;
+                fg_pid != 0
+                    && self
+                        .known
+                        .get(&fg_pid)
+                        .map(|identity| live(identity.handle.0))
+                        .transpose()
+                        .ok()?
+                        .unwrap_or(false)
+            };
+            Some(ActivitySample {
+                system_idle_ms,
+                game_in_foreground,
+            })
         }
         fn tree_alive(&mut self) -> io::Result<bool> {
             let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -343,7 +395,7 @@ mod windows {
         }
     }
 
-    fn job_alive(job: HANDLE) -> io::Result<bool> {
+    fn job_pids(job: HANDLE) -> io::Result<Vec<u32>> {
         // usize allocation guarantees alignment for the trailing PID array on
         // both Win32 and Win64. The first two fields are DWORD counters.
         let mut buffer = vec![0usize; 32];
@@ -361,7 +413,14 @@ mod windows {
             };
             let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
             if success != 0 {
-                return Ok(unsafe { (*list).NumberOfAssignedProcesses } > 0);
+                let count = unsafe { (*list).NumberOfProcessIdsInList } as usize;
+                let capacity = buffer.len() - 2 * size_of::<u32>() / size_of::<usize>();
+                if count > capacity {
+                    return Err(io::Error::other("invalid job process list length"));
+                }
+                let pids =
+                    unsafe { std::slice::from_raw_parts((*list).ProcessIdList.as_ptr(), count) };
+                return Ok(pids.iter().map(|pid| *pid as u32).collect());
             }
             if unsafe { GetLastError() } != ERROR_MORE_DATA {
                 return Err(io::Error::last_os_error());

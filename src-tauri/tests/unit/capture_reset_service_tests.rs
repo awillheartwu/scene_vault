@@ -71,6 +71,8 @@ async fn add(
 fn selection(project: &str) -> ResetPreviewInput {
     ResetPreviewInput {
         project_id: project.into(),
+        project_version_id: None,
+        unassigned_version_only: None,
         capture_item_ids: None,
         session_id: None,
         character_id: None,

@@ -12,6 +12,8 @@ pub struct PlaySession {
     pub checkpoint_at: String,
     pub raw_duration_seconds: i64,
     pub idle_deduction_seconds: i64,
+    pub auto_idle_seconds: i64,
+    pub idle_manually_edited: bool,
     pub effective_duration_seconds: i64,
     pub source: String,
     pub tracking_mode: String,

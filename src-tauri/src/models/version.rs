@@ -231,6 +231,13 @@ pub struct AssignCapturesVersionInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AssignUnassignedCapturesInput {
+    pub project_id: String,
+    pub project_version_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SuggestVersionLabelInput {
     #[serde(default)]
     pub directory_name: Option<String>,
