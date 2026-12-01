@@ -19,6 +19,7 @@ import {
   Trash2,
 } from "@lucide/vue";
 import PageHeader from "@/components/layout/PageHeader.vue";
+import NoteEditorPanel from "@/components/notes/NoteEditorPanel.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
 import InstallationRemovalDialog from "@/components/version/InstallationRemovalDialog.vue";
 import VersionEditDialog from "@/components/version/VersionEditDialog.vue";
@@ -106,6 +107,10 @@ const activeVersionLabel = computed(() => {
     "未指定"
   );
 });
+
+const versionList = computed<ProjectVersion[]>(() =>
+  (overview.value?.versions ?? []).map((entry) => entry.version),
+);
 
 async function initialize() {
   void refreshEngineBadges();
@@ -309,7 +314,7 @@ onMounted(() => void initialize());
     <PageHeader
       eyebrow="游玩档案与复盘"
       title="版本"
-      description="按游戏发行版本管理截图归属、归档体积与安装目录安全移除；后续随记、游玩时长与外部连接器将直接汇入此页。"
+      description="按游戏发行版本管理截图归属、归档体积、双层 Markdown 随记与安装目录安全移除；后续游玩时长与外部连接器将直接汇入此页。"
     >
       <template #actions>
         <div class="versions-header-actions">
@@ -664,10 +669,27 @@ onMounted(() => void initialize());
               </div>
             </section>
 
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
+                  <h3>版本随记（Markdown）</h3>
+                  <p class="card-desc">
+                    支持在当前版本随记（笔记/{{ selectedSummary.version.versionLabel }}.md）与项目总览（笔记.md）之间切换；外部用 Obsidian 等编辑后可无损回读。
+                  </p>
+                </div>
+              </div>
+              <NoteEditorPanel
+                :project-id="projectId"
+                :project-version-id="selectedSummary.version.id"
+                :versions="versionList"
+                :min-height="240"
+              />
+            </section>
+
             <div class="roadmap-note">
               <Sparkles :size="15" />
               <span>
-                后续切片将在此页直接补齐：版本 Markdown 随记（S1-2）、进程树游玩时长与挂机扣减（S1-3）、以及外部连接器脱敏推送（S2）。
+                后续切片将在此页继续补齐：进程树游玩时长与挂机扣减（S1-3）、以及外部连接器脱敏推送（S2）。
               </span>
             </div>
           </template>
@@ -780,6 +802,23 @@ onMounted(() => void initialize());
               <p v-else class="empty-inline">
                 该项目暂无已登记的安装目录。
               </p>
+            </section>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
+                  <h3>项目总览随记（笔记.md）</h3>
+                  <p class="card-desc">
+                    跨版本通用的角色印象、路线提示与整体记录；也可以直接切换查看或编辑各版本随记。
+                  </p>
+                </div>
+              </div>
+              <NoteEditorPanel
+                :project-id="projectId"
+                :project-version-id="null"
+                :versions="versionList"
+                :min-height="240"
+              />
             </section>
           </template>
         </main>

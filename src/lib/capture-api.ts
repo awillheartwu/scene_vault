@@ -805,19 +805,31 @@ export interface ClassifyPopupContext {
   characters: Character[];
 }
 
+export type ProjectNoteStatus = "local_only" | "synced" | "pending" | "failed" | "conflict";
+export type NoteConflictStrategy = "keep_local" | "use_external";
+
 export interface ProjectNote {
   id: string;
   projectId: string;
-  destinationDirectory: string;
-  remotePath: string;
+  projectVersionId: string | null;
+  destinationDirectory: string | null;
+  remotePath: string | null;
   content: string;
-  status: "synced" | "pending" | "failed";
+  contentRevision: number;
+  status: ProjectNoteStatus;
   attemptCount: number;
   nextRetryAt: string | null;
+  lastSyncedContent: string | null;
+  conflictBackupPath: string | null;
   errorMessage: string | null;
   syncedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface UpdateProjectNoteOptions {
+  projectVersionId?: string | null;
+  expectedRevision?: number | null;
 }
 
 export interface OpenProjectNoteResult {
@@ -1216,14 +1228,49 @@ export const captureApi = {
     invoke<CaptureImageFacts>("get_capture_image_facts", {
       input: { captureItemId },
     }),
-  getProjectNote: (projectId: string) =>
-    invoke<ProjectNote>("get_project_note", { input: { projectId } }),
-  updateProjectNote: (projectId: string, content: string) =>
-    invoke<ProjectNote>("update_project_note", { input: { projectId, content } }),
-  openProjectNote: (projectId: string) =>
-    invoke<OpenProjectNoteResult>("open_project_note", { input: { projectId } }),
-  revealProjectNote: (projectId: string) =>
-    invoke<OpenProjectNoteResult>("reveal_project_note", { input: { projectId } }),
+  getProjectNote: (projectId: string, projectVersionId?: string | null) =>
+    invoke<ProjectNote>("get_project_note", {
+      input: { projectId, projectVersionId: projectVersionId ?? null },
+    }),
+  listProjectNotes: (projectId: string) =>
+    invoke<ProjectNote[]>("list_project_notes", { input: { projectId } }),
+  updateProjectNote: (
+    projectId: string,
+    content: string,
+    options?: UpdateProjectNoteOptions,
+  ) =>
+    invoke<ProjectNote>("update_project_note", {
+      input: {
+        projectId,
+        projectVersionId: options?.projectVersionId ?? null,
+        content,
+        expectedRevision: options?.expectedRevision ?? null,
+      },
+    }),
+  refreshProjectNote: (projectId: string, projectVersionId?: string | null) =>
+    invoke<ProjectNote>("refresh_project_note", {
+      input: { projectId, projectVersionId: projectVersionId ?? null },
+    }),
+  resolveProjectNoteConflict: (
+    projectId: string,
+    strategy: NoteConflictStrategy,
+    projectVersionId?: string | null,
+  ) =>
+    invoke<ProjectNote>("resolve_project_note_conflict", {
+      input: {
+        projectId,
+        projectVersionId: projectVersionId ?? null,
+        strategy,
+      },
+    }),
+  openProjectNote: (projectId: string, projectVersionId?: string | null) =>
+    invoke<OpenProjectNoteResult>("open_project_note", {
+      input: { projectId, projectVersionId: projectVersionId ?? null },
+    }),
+  revealProjectNote: (projectId: string, projectVersionId?: string | null) =>
+    invoke<OpenProjectNoteResult>("reveal_project_note", {
+      input: { projectId, projectVersionId: projectVersionId ?? null },
+    }),
   getVisionSettings: () => invoke<VisionSettings>("get_vision_settings"),
   updateVisionSettings: (settings: VisionSettings) =>
     invoke<VisionSettings>("update_vision_settings", { input: { settings } }),

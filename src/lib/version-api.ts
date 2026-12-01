@@ -158,6 +158,22 @@ export interface RemoveInstallationInput {
   uninstallBridge?: boolean;
 }
 
+export type VersionSuggestionConfidence = "high" | "medium" | "low" | "none";
+
+export interface SuggestVersionLabelInput {
+  directoryName?: string | null;
+  scriptVersion?: string | null;
+}
+
+export interface VersionLabelSuggestion {
+  suggestedLabel: string | null;
+  labelSource: VersionLabelSource | null;
+  confidence: VersionSuggestionConfidence;
+  conflict: boolean;
+  directoryCandidate: string | null;
+  scriptCandidate: string | null;
+}
+
 export const versionApi = {
   getOverview: (projectId: string) =>
     invoke<ProjectVersionOverview>("get_project_version_overview", {
@@ -212,6 +228,14 @@ export const versionApi = {
   ) =>
     invoke<number>("assign_captures_version", {
       input: { projectId, projectVersionId, captureItemIds },
+    }),
+
+  suggestVersionLabel: (input: SuggestVersionLabelInput) =>
+    invoke<VersionLabelSuggestion>("suggest_project_version_label", {
+      input: {
+        directoryName: input.directoryName ?? null,
+        scriptVersion: input.scriptVersion ?? null,
+      },
     }),
 };
 

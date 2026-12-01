@@ -1,16 +1,19 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
-import { LoaderCircle } from "@lucide/vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { AlertTriangle, FolderOpen, LoaderCircle, Sparkles } from "@lucide/vue";
 import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { pathFileName, pickDirectory } from "@/lib/capture-api";
 import {
   versionApi,
   type ProjectVersion,
   type ProjectVersionStatus,
+  type VersionLabelSource,
+  type VersionLabelSuggestion,
 } from "@/lib/version-api";
 import { describeError } from "@/lib/vision-errors";
 
@@ -28,6 +31,7 @@ const emit = defineEmits<{
 const isEdit = computed(() => props.version !== null);
 
 const versionLabel = ref("");
+const labelSource = ref<VersionLabelSource>("manual");
 const scriptVersion = ref("");
 const dialogueCountText = ref("");
 const sourceDirectoryName = ref("");
@@ -36,13 +40,109 @@ const setActive = ref(true);
 const saving = ref(false);
 const errorMessage = ref("");
 
+const suggestion = ref<VersionLabelSuggestion | null>(null);
+const suggesting = ref(false);
+let suggestTimer: ReturnType<typeof setTimeout> | null = null;
+let suggestSeq = 0;
+
+function clearSuggestTimer() {
+  if (suggestTimer !== null) {
+    clearTimeout(suggestTimer);
+    suggestTimer = null;
+  }
+}
+
+async function runSuggestion() {
+  const dir = sourceDirectoryName.value.trim() || null;
+  const script = scriptVersion.value.trim() || null;
+  if (!dir && !script) {
+    suggestion.value = null;
+    suggesting.value = false;
+    return;
+  }
+  const seq = ++suggestSeq;
+  suggesting.value = true;
+  try {
+    const result = await versionApi.suggestVersionLabel({
+      directoryName: dir,
+      scriptVersion: script,
+    });
+    if (seq !== suggestSeq) return;
+    suggestion.value = result;
+  } catch {
+    if (seq === suggestSeq) {
+      suggestion.value = null;
+    }
+  } finally {
+    if (seq === suggestSeq) {
+      suggesting.value = false;
+    }
+  }
+}
+
+function scheduleSuggestion() {
+  clearSuggestTimer();
+  if (!props.open) return;
+  suggestTimer = setTimeout(() => {
+    void runSuggestion();
+  }, 180);
+}
+
+const confidenceLabel = computed(() => {
+  switch (suggestion.value?.confidence) {
+    case "high":
+      return "高置信度";
+    case "medium":
+      return "中置信度";
+    case "low":
+      return "低置信度";
+    default:
+      return "";
+  }
+});
+
+const sourceKindLabel = computed(() => {
+  switch (suggestion.value?.labelSource) {
+    case "directory":
+      return "目录名";
+    case "script_version":
+      return "脚本版本";
+    default:
+      return "";
+  }
+});
+
+const showSuggestionBanner = computed(() => {
+  if (!suggestion.value) return false;
+  return Boolean(suggestion.value.suggestedLabel || suggestion.value.conflict);
+});
+
+function applySuggestedLabel(label: string, source: VersionLabelSource) {
+  versionLabel.value = label;
+  labelSource.value = source;
+}
+
+function onVersionLabelInput() {
+  labelSource.value = "manual";
+}
+
+async function pickDirectoryName() {
+  const picked = await pickDirectory();
+  if (!picked) return;
+  sourceDirectoryName.value = pathFileName(picked);
+}
+
 watch(
   () => [props.open, props.version] as const,
   ([open, target]) => {
+    clearSuggestTimer();
+    suggestSeq += 1;
+    suggestion.value = null;
     if (!open) return;
     errorMessage.value = "";
     if (target) {
       versionLabel.value = target.versionLabel;
+      labelSource.value = target.labelSource;
       scriptVersion.value = target.scriptVersion ?? "";
       dialogueCountText.value =
         target.dialogueCount !== null && target.dialogueCount !== undefined
@@ -53,15 +153,27 @@ watch(
       setActive.value = target.isActive;
     } else {
       versionLabel.value = "";
+      labelSource.value = "manual";
       scriptVersion.value = "";
       dialogueCountText.value = "";
       sourceDirectoryName.value = "";
       status.value = "active";
       setActive.value = true;
     }
+    if (sourceDirectoryName.value.trim() || scriptVersion.value.trim()) {
+      void runSuggestion();
+    }
   },
   { immediate: true },
 );
+
+watch([sourceDirectoryName, scriptVersion], () => {
+  scheduleSuggestion();
+});
+
+onBeforeUnmount(() => {
+  clearSuggestTimer();
+});
 
 async function submit() {
   const label = versionLabel.value.trim();
@@ -113,7 +225,7 @@ async function submit() {
       saved = await versionApi.createVersion({
         projectId: props.projectId,
         versionLabel: label,
-        labelSource: "manual",
+        labelSource: labelSource.value,
         scriptVersion: trimmedScript,
         dialogueCount: parsedDialogue,
         dialogueCountSource: parsedDialogue !== null ? "manual" : null,
@@ -156,8 +268,72 @@ async function submit() {
             placeholder="例如 v0.18、Chapter 4: Update 6"
             :disabled="saving"
             autofocus
+            @input="onVersionLabelInput"
           />
         </label>
+
+        <div
+          v-if="showSuggestionBanner && suggestion"
+          class="sv-suggest-banner"
+          :class="{ conflict: suggestion.conflict }"
+          role="status"
+        >
+          <div class="sv-suggest-head">
+            <AlertTriangle v-if="suggestion.conflict" :size="15" />
+            <Sparkles v-else :size="15" />
+            <span v-if="suggestion.conflict">
+              目录名提取（<strong>{{ suggestion.directoryCandidate }}</strong>）与脚本版本（<strong>{{ suggestion.scriptCandidate }}</strong>）不一致，请确认以哪个为准
+            </span>
+            <span v-else>
+              推荐版本名：<strong>{{ suggestion.suggestedLabel }}</strong>
+              <small v-if="sourceKindLabel || confidenceLabel">
+                （{{ [sourceKindLabel, confidenceLabel].filter(Boolean).join(" · ") }}）
+              </small>
+            </span>
+          </div>
+          <div class="sv-suggest-actions">
+            <template v-if="suggestion.conflict">
+              <button
+                v-if="suggestion.directoryCandidate"
+                type="button"
+                class="sv-suggest-btn"
+                :disabled="saving"
+                @click="applySuggestedLabel(suggestion.directoryCandidate, 'directory')"
+              >
+                采用目录名 {{ suggestion.directoryCandidate }}
+              </button>
+              <button
+                v-if="suggestion.scriptCandidate"
+                type="button"
+                class="sv-suggest-btn"
+                :disabled="saving"
+                @click="applySuggestedLabel(suggestion.scriptCandidate, 'script_version')"
+              >
+                采用脚本 {{ suggestion.scriptCandidate }}
+              </button>
+            </template>
+            <button
+              v-else-if="suggestion.suggestedLabel && versionLabel.trim() !== suggestion.suggestedLabel"
+              type="button"
+              class="sv-suggest-btn"
+              :disabled="saving"
+              @click="
+                applySuggestedLabel(
+                  suggestion.suggestedLabel,
+                  suggestion.labelSource ?? 'directory',
+                )
+              "
+            >
+              采用建议
+            </button>
+            <span
+              v-else-if="suggestion.suggestedLabel && versionLabel.trim() === suggestion.suggestedLabel"
+              class="sv-suggest-applied"
+            >
+              已匹配
+            </span>
+          </div>
+        </div>
 
         <div class="sv-field-grid">
           <label class="sv-field">
@@ -182,15 +358,26 @@ async function submit() {
           </label>
         </div>
 
-        <label class="sv-field">
-          <span>来源目录名（可选，仅单层文件夹名）</span>
+        <div class="sv-field">
+          <div class="sv-field-label-row">
+            <span>来源目录名（可选，仅单层文件夹名，用于自动推断版本名）</span>
+            <button
+              type="button"
+              class="sv-dir-pick-btn"
+              :disabled="saving"
+              @click="pickDirectoryName"
+            >
+              <FolderOpen :size="13" />选文件夹提取
+            </button>
+          </div>
           <input
             v-model="sourceDirectoryName"
             type="text"
             placeholder="例如 MyGame-0.18-pc"
             :disabled="saving"
           />
-        </label>
+          <small v-if="suggesting" class="sv-field-hint">正在分析版本名候选…</small>
+        </div>
 
         <label v-if="isEdit" class="sv-field">
           <span>版本状态</span>
@@ -226,7 +413,7 @@ async function submit() {
 
 <style scoped>
 .sv-version-dialog {
-  max-width: 520px;
+  max-width: 540px;
 }
 
 .sv-version-dialog-error {
@@ -246,6 +433,63 @@ async function submit() {
   margin-top: 14px;
 }
 
+.sv-suggest-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+  background: color-mix(in srgb, var(--primary) 8%, var(--card));
+  font-size: 12.5px;
+  color: var(--foreground);
+}
+
+.sv-suggest-banner.conflict {
+  border-color: color-mix(in srgb, var(--warn) 50%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--card));
+}
+
+.sv-suggest-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  line-height: 1.45;
+}
+
+.sv-suggest-head small {
+  color: var(--muted-foreground);
+}
+
+.sv-suggest-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv-suggest-btn {
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sv-suggest-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.sv-suggest-applied {
+  font-size: 11.5px;
+  color: var(--ok);
+  font-weight: 600;
+}
+
 .sv-field-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -257,6 +501,37 @@ async function submit() {
   flex-direction: column;
   gap: 6px;
   font-size: 13px;
+  color: var(--muted-foreground);
+}
+
+.sv-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sv-dir-pick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--secondary);
+  color: var(--foreground);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sv-dir-pick-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.sv-field-hint {
+  font-size: 11.5px;
   color: var(--muted-foreground);
 }
 

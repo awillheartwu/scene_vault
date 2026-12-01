@@ -22,6 +22,7 @@ import {
   ChevronRight,
   ChevronUp,
   CircleStop,
+  FileText,
   FolderOpen,
   FolderPlus,
   FolderInput,
@@ -63,6 +64,7 @@ import {
 } from "@/components/ui/dialog";
 import ProjectRenameDialog from "@/components/project/ProjectRenameDialog.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
+import NoteEditorPanel from "@/components/notes/NoteEditorPanel.vue";
 import CaptureVersionBar from "@/components/version/CaptureVersionBar.vue";
 import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
 import {
@@ -227,6 +229,7 @@ const deferredImportCount = ref(0);
 const showProjectForm = ref(false);
 const renameTarget = ref<Project | null>(null);
 const labelPanelOpen = ref(false);
+const rightPanelTab = ref<"label" | "note">("label");
 const sessionToolsOpen = ref(true);
 const showCharacterForm = ref(false);
 const newProjectName = ref("");
@@ -1232,6 +1235,7 @@ async function doLabel(itemId: string, characterId: string) {
 async function submitClassification(classification: CaptureClassification) {
   if (!selectedItem.value || classification === "person") {
     pendingClassification.value = "person";
+    rightPanelTab.value = "label";
     labelPanelOpen.value = true;
     void refreshSuggestion();
     return;
@@ -1768,10 +1772,25 @@ onBeforeUnmount(() => {
                 v-if="!isWideLayout"
                 type="button"
                 class="secondary-action label-panel-trigger"
-                :aria-expanded="labelPanelOpen"
-                @click="labelPanelOpen = true"
+                :aria-expanded="labelPanelOpen && rightPanelTab === 'label'"
+                @click="
+                  rightPanelTab = 'label';
+                  labelPanelOpen = true;
+                "
               >
                 <UserRound :size="16" />角色与分类
+              </button>
+              <button
+                v-if="!isWideLayout"
+                type="button"
+                class="secondary-action label-panel-trigger"
+                :aria-expanded="labelPanelOpen && rightPanelTab === 'note'"
+                @click="
+                  rightPanelTab = 'note';
+                  labelPanelOpen = true;
+                "
+              >
+                <FileText :size="16" />随记
               </button>
             </div>
           </div>
@@ -1870,10 +1889,45 @@ onBeforeUnmount(() => {
 
       <ResponsiveDetailPanel
         v-model:open="labelPanelOpen"
-        title="角色与分类"
-        description="选择分类，并在人物截图中指定主角色。"
+        :title="rightPanelTab === 'note' ? '快捷随记' : '角色与分类'"
+        :description="rightPanelTab === 'note' ? '记录当前版本或项目总览随记，支持与外部编辑器同步。' : '选择分类，并在人物截图中指定主角色。'"
         panel-class="label-panel"
       >
+        <div class="right-panel-tabs" role="tablist" aria-label="右侧工作栏切换">
+          <button
+            type="button"
+            role="tab"
+            class="right-panel-tab"
+            :class="{ active: rightPanelTab === 'label' }"
+            :aria-selected="rightPanelTab === 'label'"
+            @click="rightPanelTab = 'label'"
+          >
+            <UserRound :size="14" />角色与分类
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="right-panel-tab"
+            :class="{ active: rightPanelTab === 'note' }"
+            :aria-selected="rightPanelTab === 'note'"
+            @click="rightPanelTab = 'note'"
+          >
+            <FileText :size="14" />随记
+          </button>
+        </div>
+
+        <div v-show="rightPanelTab === 'note'" class="capture-note-pane">
+          <NoteEditorPanel
+            v-if="projectId"
+            :project-id="projectId"
+            :project-version-id="activeVersionId"
+            compact
+            fill-height
+          />
+          <p v-else class="character-empty">请先选择一个项目以记录随记。</p>
+        </div>
+
+        <div v-show="rightPanelTab === 'label'" class="capture-label-pane">
         <div class="label-panel-heading">
           <div>
             <span class="eyebrow">快速分类</span>
@@ -2013,6 +2067,7 @@ onBeforeUnmount(() => {
             <kbd>Enter</kbd>
           </button>
           <p>选择角色后开始本地处理和可靠归档</p>
+        </div>
         </div>
       </ResponsiveDetailPanel>
     </div>
@@ -2294,5 +2349,47 @@ onBeforeUnmount(() => {
 .capture-card { position: relative; }
 .capture-card-select { display: block; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; }
 .capture-card-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.right-panel-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--muted);
+  flex: none;
+}
+
+.right-panel-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
+}
+
+.right-panel-tab.active {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: var(--card-shadow);
+}
+
+.capture-label-pane,
+.capture-note-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
 
 </style>
