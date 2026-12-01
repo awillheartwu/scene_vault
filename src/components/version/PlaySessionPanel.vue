@@ -29,10 +29,17 @@ const props = withDefaults(
     projectVersionId?: string | null;
     unassignedOnly?: boolean;
     versions: ProjectVersion[];
+    summaryTotals?: {
+      count: number;
+      rawSeconds: number;
+      idleSeconds: number;
+      effectiveSeconds: number;
+    } | null;
   }>(),
   {
     projectVersionId: null,
     unassignedOnly: false,
+    summaryTotals: null,
   },
 );
 
@@ -60,17 +67,34 @@ const editingSessionId = ref<string | null>(null);
 const editIdleMinutes = ref("0");
 const editNote = ref("");
 
+const PAGE_SIZE = 5;
+const page = ref(1);
 let loadSeq = 0;
 
 const totalRawSeconds = computed(() =>
-  sessions.value.reduce((sum, item) => sum + item.rawDurationSeconds, 0),
+  props.summaryTotals
+    ? props.summaryTotals.rawSeconds
+    : sessions.value.reduce((sum, item) => sum + item.rawDurationSeconds, 0),
 );
 const totalIdleSeconds = computed(() =>
-  sessions.value.reduce((sum, item) => sum + item.idleDeductionSeconds, 0),
+  props.summaryTotals
+    ? props.summaryTotals.idleSeconds
+    : sessions.value.reduce((sum, item) => sum + item.idleDeductionSeconds, 0),
 );
 const totalEffectiveSeconds = computed(() =>
-  sessions.value.reduce((sum, item) => sum + item.effectiveDurationSeconds, 0),
+  props.summaryTotals
+    ? props.summaryTotals.effectiveSeconds
+    : sessions.value.reduce((sum, item) => sum + item.effectiveDurationSeconds, 0),
 );
+const totalSessionCount = computed(() =>
+  props.summaryTotals ? props.summaryTotals.count : sessions.value.length,
+);
+const totalPages = computed(() => Math.max(1, Math.ceil(sessions.value.length / PAGE_SIZE)));
+const pagedSessions = computed(() => {
+  const safePage = Math.min(page.value, totalPages.value);
+  const start = (safePage - 1) * PAGE_SIZE;
+  return sessions.value.slice(start, start + PAGE_SIZE);
+});
 const runningSessions = computed(() =>
   sessions.value.filter((item) => item.status === "running"),
 );
@@ -92,6 +116,9 @@ async function loadSessions(silent = false) {
     });
     if (seq !== loadSeq || !isActive()) return;
     sessions.value = rows;
+    if (page.value > Math.max(1, Math.ceil(rows.length / PAGE_SIZE))) {
+      page.value = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+    }
   } catch (error) {
     if (seq === loadSeq && isActive()) {
       errorMessage.value = describeError(error);
@@ -295,6 +322,7 @@ watch(
   () => {
     editingSessionId.value = null;
     manualOpen.value = false;
+    page.value = 1;
     void loadSessions();
   },
   { immediate: true },
@@ -330,7 +358,7 @@ onMounted(async () => {
       </div>
       <div class="play-stat">
         <span class="play-stat-label">记录条数</span>
-        <strong>{{ sessions.length }} 次</strong>
+        <strong>{{ totalSessionCount }} 次</strong>
       </div>
 
       <div class="play-bar-actions">
@@ -395,7 +423,7 @@ onMounted(async () => {
 
     <div v-else-if="sessions.length" class="session-list">
       <div
-        v-for="session in sessions"
+        v-for="session in pagedSessions"
         :key="session.id"
         class="session-row"
         :class="{ running: session.status === 'running' }"
@@ -522,6 +550,36 @@ onMounted(async () => {
             </button>
           </div>
         </form>
+      </div>
+
+      <div
+        v-if="totalPages > 1 || totalSessionCount > sessions.length"
+        class="session-pagination"
+      >
+        <span class="session-pagination-info">
+          第 {{ page }} / {{ totalPages }} 页 · 显示最近 {{ sessions.length }} 条
+          <template v-if="totalSessionCount > sessions.length">
+            （数据库共 {{ totalSessionCount }} 次，上方总时长已全量统计）
+          </template>
+        </span>
+        <div v-if="totalPages > 1" class="session-pagination-actions">
+          <button
+            type="button"
+            class="secondary-action"
+            :disabled="page <= 1"
+            @click="page = Math.max(1, page - 1)"
+          >
+            上一页
+          </button>
+          <button
+            type="button"
+            class="secondary-action"
+            :disabled="page >= totalPages"
+            @click="page = Math.min(totalPages, page + 1)"
+          >
+            下一页
+          </button>
+        </div>
       </div>
     </div>
 
@@ -794,6 +852,32 @@ onMounted(async () => {
   align-items: center;
   gap: 6px;
   margin-left: auto;
+}
+
+.session-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+}
+
+.session-pagination-info {
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.session-pagination-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-pagination-actions .secondary-action {
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 12px;
 }
 
 @media (max-width: 720px) {

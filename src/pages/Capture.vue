@@ -830,6 +830,18 @@ async function detectAndMaybeInstallEngine(path: string) {
   }
 }
 
+function formatLaunchOptionLabel(option: ProjectGameLaunchOption): string {
+  const duplicateName =
+    gameLaunchOptions.value.filter((item) => item.gameName === option.gameName).length > 1;
+  if (!duplicateName) {
+    return `${option.gameName} · ${pathFileName(option.executable)}`;
+  }
+  const parts = option.engineRoot.replace(/\\/g, "/").split("/").filter(Boolean);
+  const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
+  const prefix = parent ? `${parent} / ${option.gameName}` : option.gameName;
+  return `${prefix} · ${pathFileName(option.executable)}`;
+}
+
 async function launchProjectGame() {
   const current = projectId.value;
   if (!current || busy.value) return;
@@ -1808,11 +1820,11 @@ onBeforeUnmount(() => {
           <div v-if="gameLaunchOpen && gameLaunchOptions.length > 1" class="game-launch-list">
             <div
               v-for="option in gameLaunchOptions"
-              :key="option.integrationId"
+              :key="option.executable"
               class="game-launch-row"
             >
               <span :title="option.executable">
-                {{ option.gameName }} · {{ pathFileName(option.executable) }}{{ option.recommended ? "（推荐）" : "" }}
+                {{ formatLaunchOptionLabel(option) }}{{ option.recommended ? "（推荐）" : "" }}
               </span>
               <button type="button" :disabled="busy" @click="startProjectGame(projectId, option)">
                 启动

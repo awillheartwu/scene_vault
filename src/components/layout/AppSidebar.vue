@@ -27,14 +27,14 @@ const menus = [
     icon: Camera,
   },
   {
-    name: "版本",
-    path: "/versions",
-    icon: Layers,
-  },
-  {
     name: "人物",
     path: "/workbench",
     icon: UserRound,
+  },
+  {
+    name: "版本",
+    path: "/versions",
+    icon: Layers,
   },
   {
     name: "截图",

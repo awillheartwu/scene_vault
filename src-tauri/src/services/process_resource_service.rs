@@ -19,6 +19,7 @@ pub fn restore_dev_runtime_affinity() -> std::io::Result<Option<(usize, usize)>>
     }
 }
 
+#[cfg(not(windows))]
 pub fn register_external_game(child: &std::process::Child) {
     platform::register_external_game(child);
 }
@@ -82,7 +83,6 @@ mod platform {
     use std::{
         collections::{BTreeMap, HashMap, HashSet},
         mem::{size_of, zeroed},
-        os::windows::io::AsRawHandle,
         sync::{Mutex, OnceLock},
         time::Instant,
     };
@@ -142,10 +142,6 @@ mod platform {
     /// PIDs of external games launched via `game_launch_service`, paired with
     /// their Windows creation timestamp to guard against PID reuse.
     static EXTERNAL_GAME_PIDS: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
-
-    pub fn register_external_game(child: &std::process::Child) {
-        register_external_game_raw(child.id(), child.as_raw_handle());
-    }
 
     pub fn register_external_game_raw(pid: u32, handle: *mut std::ffi::c_void) {
         // Borrow the original handle to freeze identity before a launcher exits.

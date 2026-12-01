@@ -29,9 +29,11 @@ import VersionEditDialog from "@/components/version/VersionEditDialog.vue";
 import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
 import {
   captureApi,
+  engineApi,
   pickDirectory,
   revealPath,
   type Project,
+  type ProjectSourceDirectory,
 } from "@/lib/capture-api";
 import {
   formatPlayDuration,
@@ -59,6 +61,7 @@ const { engineVersions, refreshEngineBadges } = useProjectEngineBadges();
 const projects = ref<Project[]>([]);
 const projectId = ref("");
 const overview = ref<ProjectVersionOverview | null>(null);
+const sourceDirs = ref<ProjectSourceDirectory[]>([]);
 const selectedVersionId = ref<string | null>(null);
 const loading = ref(false);
 const busy = ref(false);
@@ -203,10 +206,73 @@ async function initialize() {
   }
 }
 
+function normalizeDirPath(value: string): string {
+  return value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function captureSourceState(installDirectory: string): "enabled" | "paused" | "none" {
+  const target = normalizeDirPath(installDirectory);
+  const match = sourceDirs.value.find(
+    (dir) => normalizeDirPath(dir.directory) === target,
+  );
+  if (!match) return "none";
+  return match.enabled ? "enabled" : "paused";
+}
+
+async function detectAndInstallBridgeIfRenpy(
+  project: string,
+  directory: string,
+): Promise<{ installed: boolean; warning: string | null }> {
+  try {
+    const detection = await engineApi.detectEngine(directory);
+    const existing = await engineApi.getProjectIntegration(project).catch(() => []);
+    const alreadyInstalled = existing.some(
+      (view) =>
+        normalizeDirPath(view.integration.gameDirectory) ===
+        normalizeDirPath(detection.gameDirectory),
+    );
+    if (alreadyInstalled) {
+      return { installed: false, warning: null };
+    }
+    const view = await engineApi.installBridge(project, detection.engineRoot);
+    void refreshEngineBadges();
+    return { installed: true, warning: view.warning ?? null };
+  } catch {
+    // Non-Ren'Py directory or inaccessible game subfolder: silently skip bridge install.
+    return { installed: false, warning: null };
+  }
+}
+
+async function addInstallationToCaptureSources(entry: ProjectVersionInstallationView) {
+  if (!projectId.value || busy.value) return;
+  const current = projectId.value;
+  busy.value = true;
+  try {
+    await captureApi.addSourceDirectory(current, entry.installation.installDirectory);
+    const bridge = entry.installation.engineIntegrationId
+      ? { installed: false, warning: null }
+      : await detectAndInstallBridgeIfRenpy(current, entry.installation.installDirectory);
+    if (bridge.installed) {
+      toast.success(
+        `已将「${entry.installation.directoryName}」加入截图来源并自动安装 Ren'Py 插件（启动游戏时可直接选择）`,
+      );
+    } else {
+      toast.success(`已将「${entry.installation.directoryName}」加入捕获页截图来源，下次开始会话生效`);
+    }
+    if (bridge.warning) toast.info(bridge.warning);
+    await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function loadOverview() {
   const request = ++loadRequest;
   if (!projectId.value) {
     overview.value = null;
+    sourceDirs.value = [];
     selectedVersionId.value = null;
     return;
   }
@@ -214,9 +280,13 @@ async function loadOverview() {
   loading.value = true;
   errorMessage.value = "";
   try {
-    const next = await versionApi.getOverview(projectId.value);
+    const [next, nextSources] = await Promise.all([
+      versionApi.getOverview(projectId.value),
+      captureApi.listSourceDirectories(projectId.value).catch(() => []),
+    ]);
     if (request !== loadRequest) return;
     overview.value = next;
+    sourceDirs.value = nextSources;
     if (
       !unassignedTargetVersionId.value ||
       !next.versions.some((entry) => entry.version.id === unassignedTargetVersionId.value)
@@ -375,17 +445,24 @@ async function bindExistingInstallation(
 
 async function pickAndBindDirectory(versionId: string | null) {
   if (!projectId.value) return;
+  const current = projectId.value;
   const dir = await pickDirectory();
   if (!dir) return;
   busy.value = true;
   try {
     await versionApi.bindInstallation({
-      projectId: projectId.value,
+      projectId: current,
       projectVersionId: versionId,
       installDirectory: dir,
       addCaptureSource: true,
     });
-    toast.success("已登记并绑定本机安装目录，并同步加入捕获页截图来源");
+    const bridge = await detectAndInstallBridgeIfRenpy(current, dir);
+    if (bridge.installed) {
+      toast.success("已绑定本机安装目录、同步加入截图来源，并自动安装 Ren'Py 插件");
+    } else {
+      toast.success("已登记并绑定本机安装目录，并同步加入捕获页截图来源");
+    }
+    if (bridge.warning) toast.info(bridge.warning);
     await loadOverview();
   } catch (error) {
     toast.error(describeError(error));
@@ -869,6 +946,30 @@ onMounted(() => void initialize());
                       >
                         未计入（副本）
                       </span>
+                      <span
+                        v-if="
+                          entry.installation.status === 'present' &&
+                          captureSourceState(entry.installation.installDirectory) === 'enabled'
+                        "
+                        class="version-pill ok"
+                      >
+                        已加入截图来源
+                      </span>
+                      <span
+                        v-else-if="
+                          entry.installation.status === 'present' &&
+                          captureSourceState(entry.installation.installDirectory) === 'paused'
+                        "
+                        class="version-pill muted"
+                      >
+                        截图来源已暂停
+                      </span>
+                      <span
+                        v-else-if="entry.installation.status === 'present'"
+                        class="version-pill warn"
+                      >
+                        未加入截图来源
+                      </span>
                       <span v-if="entry.engineVersion" class="version-pill muted">
                         SDK {{ entry.engineVersion }}
                       </span>
@@ -928,6 +1029,19 @@ onMounted(() => void initialize());
                       <Layers :size="14" />拆为新版本
                     </button>
                     <button
+                      v-if="
+                        entry.directoryExists &&
+                        captureSourceState(entry.installation.installDirectory) === 'none'
+                      "
+                      type="button"
+                      class="secondary-action"
+                      :disabled="busy"
+                      title="将此安装目录加入捕获页的截图来源监听列表"
+                      @click="addInstallationToCaptureSources(entry)"
+                    >
+                      <FolderPlus :size="14" />加入截图来源
+                    </button>
+                    <button
                       v-if="entry.directoryExists"
                       type="button"
                       class="secondary-action"
@@ -958,9 +1072,10 @@ onMounted(() => void initialize());
                       type="button"
                       class="secondary-action danger"
                       :disabled="busy"
+                      title="删包前安全预检并移除 SV 关联（不会删除磁盘上的游戏目录）"
                       @click="openRemovalPreflight(entry)"
                     >
-                      <ShieldAlert :size="14" />移除关联 / 删包前预检
+                      <ShieldAlert :size="14" />移除关联
                     </button>
                   </div>
                 </div>
@@ -1065,6 +1180,12 @@ onMounted(() => void initialize());
                 :project-id="projectId"
                 :project-version-id="selectedSummary.version.id"
                 :versions="versionList"
+                :summary-totals="{
+                  count: selectedSummary.playSessionCount,
+                  rawSeconds: selectedSummary.totalRawPlaySeconds,
+                  idleSeconds: selectedSummary.totalIdleDeductionSeconds,
+                  effectiveSeconds: selectedSummary.totalEffectivePlaySeconds,
+                }"
                 @changed="loadOverview"
               />
             </section>
@@ -1220,6 +1341,30 @@ onMounted(() => void initialize());
                         {{ entry.versionLabel }}
                       </span>
                       <span v-else class="version-pill muted">未绑版本</span>
+                      <span
+                        v-if="
+                          entry.installation.status === 'present' &&
+                          captureSourceState(entry.installation.installDirectory) === 'enabled'
+                        "
+                        class="version-pill ok"
+                      >
+                        已加入截图来源
+                      </span>
+                      <span
+                        v-else-if="
+                          entry.installation.status === 'present' &&
+                          captureSourceState(entry.installation.installDirectory) === 'paused'
+                        "
+                        class="version-pill muted"
+                      >
+                        截图来源已暂停
+                      </span>
+                      <span
+                        v-else-if="entry.installation.status === 'present'"
+                        class="version-pill warn"
+                      >
+                        未加入截图来源
+                      </span>
                       <span v-if="entry.detectedScriptVersion" class="version-pill muted">
                         脚本 {{ entry.detectedScriptVersion }}
                       </span>
@@ -1230,6 +1375,19 @@ onMounted(() => void initialize());
                     <span class="install-path">{{ entry.installation.installDirectory }}</span>
                   </div>
                   <div v-if="entry.installation.status === 'present'" class="install-actions">
+                    <button
+                      v-if="
+                        entry.directoryExists &&
+                        captureSourceState(entry.installation.installDirectory) === 'none'
+                      "
+                      type="button"
+                      class="secondary-action"
+                      :disabled="busy"
+                      title="将此安装目录加入捕获页的截图来源监听列表"
+                      @click="addInstallationToCaptureSources(entry)"
+                    >
+                      <FolderPlus :size="14" />加入截图来源
+                    </button>
                     <button
                       v-if="entry.directoryExists"
                       type="button"
@@ -1268,7 +1426,7 @@ onMounted(() => void initialize());
                       :disabled="busy"
                       @click="openRemovalPreflight(entry)"
                     >
-                      <ShieldAlert :size="14" />移除关联 / 删包前预检
+                      <ShieldAlert :size="14" />移除关联
                     </button>
                   </div>
                 </div>
@@ -1674,11 +1832,10 @@ onMounted(() => void initialize());
 
 .install-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 11px 13px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 12px 14px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border);
   background: var(--background);
@@ -1691,9 +1848,8 @@ onMounted(() => void initialize());
 .install-main {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
-  flex: 1;
 }
 
 .install-title {
@@ -1713,8 +1869,16 @@ onMounted(() => void initialize());
 .install-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
   flex-wrap: wrap;
+  gap: 8px 6px;
+  padding-top: 9px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.install-actions .secondary-action {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
 }
 
 .bind-select {
