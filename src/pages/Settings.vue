@@ -8,7 +8,7 @@ import {
   watch,
   type Component,
 } from "vue";
-import { onBeforeRouteLeave } from "vue-router";
+import { onBeforeRouteLeave, useRoute } from "vue-router";
 import {
   Cpu,
   FileSearch,
@@ -17,6 +17,7 @@ import {
   HardDrive,
   Keyboard,
   LoaderCircle,
+  Plug,
   RotateCcw,
   Save,
   ScanFace,
@@ -52,6 +53,7 @@ import CornerFallbackPicker from "@/components/common/CornerFallbackPicker.vue";
 import FaceTextPositionPicker from "@/components/common/FaceTextPositionPicker.vue";
 import PageHeader from "@/components/layout/PageHeader.vue";
 import ResourceStoragePanel from "@/components/settings/ResourceStoragePanel.vue";
+import ExternalConnectorSettings from "@/components/settings/ExternalConnectorSettings.vue";
 import { recordClientEvent } from "@/lib/client-log";
 import { toast } from "@/lib/toast";
 import { describeError } from "@/lib/vision-errors";
@@ -69,7 +71,7 @@ const NAMING_PLACEHOLDERS: [string, string][] = [
 
 const DEFAULT_NAMING_TEMPLATE = "{source} - {character} - {id}";
 
-type SettingsCategoryKey = "general" | "naming" | "recognition" | "processing" | "vision" | "resources";
+type SettingsCategoryKey = "general" | "naming" | "recognition" | "processing" | "vision" | "resources" | "connectors";
 
 const CATEGORIES: { key: SettingsCategoryKey; label: string; icon: Component }[] = [
   { key: "general", label: "通用设置", icon: Settings2 },
@@ -78,9 +80,16 @@ const CATEGORIES: { key: SettingsCategoryKey; label: string; icon: Component }[]
   { key: "processing", label: "视觉处理参数", icon: Wand2 },
   { key: "vision", label: "视觉引擎", icon: Cpu },
   { key: "resources", label: "资源与存储", icon: HardDrive },
+  { key: "connectors", label: "外部连接器", icon: Plug },
 ];
 
-const activeCategory = ref<SettingsCategoryKey>("general");
+const route = useRoute();
+const initialTab =
+  typeof route.query.tab === "string" &&
+  CATEGORIES.some((cat) => cat.key === route.query.tab)
+    ? (route.query.tab as SettingsCategoryKey)
+    : "general";
+const activeCategory = ref<SettingsCategoryKey>(initialTab);
 
 const settings = ref<VisionSettings>({
   pythonExecutablePath: null,
@@ -294,6 +303,7 @@ const dirtyByCategory = computed<Record<SettingsCategoryKey, boolean>>(() => ({
   processing: processingDirty.value,
   vision: visionDirty.value,
   resources: false,
+  connectors: false,
 }));
 const hasDirtySettings = computed(() => Object.values(dirtyByCategory.value).some(Boolean));
 
@@ -1650,6 +1660,16 @@ onBeforeUnmount(() => {
             v-if="activeCategory === 'resources'"
             :recognizer="settings.recognizer"
           />
+        </div>
+
+        <div
+          id="settings-pane-connectors"
+          class="settings-pane"
+          role="tabpanel"
+          aria-labelledby="settings-tab-connectors"
+          v-show="activeCategory === 'connectors'"
+        >
+          <ExternalConnectorSettings v-if="activeCategory === 'connectors'" />
         </div>
       </div>
     </div>

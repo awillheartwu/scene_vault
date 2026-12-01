@@ -17,12 +17,12 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
   Trash2,
 } from "@lucide/vue";
 import PageHeader from "@/components/layout/PageHeader.vue";
 import NoteEditorPanel from "@/components/notes/NoteEditorPanel.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
+import ExternalSyncPanel from "@/components/version/ExternalSyncPanel.vue";
 import InstallationRemovalDialog from "@/components/version/InstallationRemovalDialog.vue";
 import PlaySessionPanel from "@/components/version/PlaySessionPanel.vue";
 import VersionEditDialog from "@/components/version/VersionEditDialog.vue";
@@ -118,6 +118,10 @@ const activeVersionLabel = computed(() => {
 
 const versionList = computed<ProjectVersion[]>(() =>
   (overview.value?.versions ?? []).map((entry) => entry.version),
+);
+
+const currentProjectName = computed(
+  () => projects.value.find((project) => project.id === projectId.value)?.name ?? "",
 );
 
 async function initialize() {
@@ -767,12 +771,22 @@ onMounted(() => void initialize());
               />
             </section>
 
-            <div class="roadmap-note">
-              <Sparkles :size="15" />
-              <span>
-                下一切片（S2）将在此页补齐可选外部连接器：作品绑定、脱敏推送预览与幂等同步。
-              </span>
-            </div>
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
+                  <h3>外部连接器同步（可选）</h3>
+                  <p class="card-desc">
+                    仅在手动操作时向已启用的外部服务推送脱敏游玩快照（版本号、脚本版本、对话总数、有效游玩时长与纯文本随记）；不上传任何本地图片或绝对路径。
+                  </p>
+                </div>
+              </div>
+              <ExternalSyncPanel
+                :project-id="projectId"
+                :project-name="currentProjectName"
+                :project-version-id="selectedSummary.version.id"
+                :version-label="selectedSummary.version.versionLabel"
+              />
+            </section>
           </template>
 
           <template v-else>
@@ -1336,18 +1350,6 @@ onMounted(() => void initialize());
 .empty-inline {
   margin: 0;
   font-size: 13px;
-  color: var(--muted-foreground);
-}
-
-.roadmap-note {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 11px 14px;
-  border-radius: var(--radius-control);
-  border: 1px dashed var(--border);
-  background: color-mix(in srgb, var(--muted) 65%, transparent);
-  font-size: 12px;
   color: var(--muted-foreground);
 }
 
