@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Builds the Windows 1.0 release installers (NSIS) in two modes:
 
@@ -40,6 +40,8 @@ param(
     [string]$BumpVersion = "",
     # Create the annotated release tag (v<Version>) after a successful build.
     [switch]$CreateTag,
+    # Publish the release announcement locally after packaging (never runs in CI).
+    [switch]$Announce,
     # Local build policy: CPU 0-9 (ten logical CPUs). Child processes inherit
     # this mask; runtime image-processing threads follow the app setting.
     [int]$AffinityMask = 0x3FF
@@ -378,6 +380,15 @@ if ($SignCertificatePath) {
 if ($CreateTag) {
     git tag -a "v$Version" -m "Scene Vault $Version"
     Write-Host "  Created tag v$Version (push with: git push github v$Version)"
+}
+
+if ($Announce) {
+    if ($env:CI -eq "true" -or $env:GITHUB_ACTIONS -eq "true") {
+        Write-Host "  Skipping -Announce inside CI environment."
+    } else {
+        Write-Host "  Publishing release announcement for v$Version..."
+        Run-Native $Node @("scripts/announce-release.mjs", "--version", "v$Version") (Join-Path $LogDir "announce")
+    }
 }
 
 Write-Host "[5/6] Done. Artifacts:"

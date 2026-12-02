@@ -244,6 +244,9 @@ fn http_failure(status: Option<u16>, code: Option<&str>) -> (String, String, Str
             "SV_REVISION_CONFLICT" => "此修订号与远端内容冲突；请明确选择强制生成新修订后重试",
             "SV_BINDING_CONFLICT" => "远端作品或版本绑定冲突，请核对并重新绑定",
             "SV_AMBIGUOUS_WORK" => "远端作品匹配不唯一，请明确绑定作品后重试",
+            "SV_WORK_NOT_FOUND" => {
+                "远端未找到匹配作品，可调整关键词重试、核对绑定，或先以「新游草稿」推送"
+            }
             _ => match status {
                 Some(401) => "访问令牌无效或已过期，请更新令牌后重试",
                 Some(409) => "远端数据冲突，请核对绑定与修订后重试",
