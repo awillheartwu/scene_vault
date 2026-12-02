@@ -49,6 +49,7 @@ const matchMode = ref<"title" | "slug" | "workId">("title");
 const matchQuery = ref("");
 const matching = ref(false);
 const matchResult = ref<ExternalWorkMatchResult | null>(null);
+const matchResultContext = ref<{ projectId: string; profileId: string } | null>(null);
 const bindingBusy = ref(false);
 
 // Push options & preview
@@ -61,6 +62,8 @@ const pushing = ref(false);
 const preview = ref<ExternalVersionPushPreview | null>(null);
 
 let loadSeq = 0;
+let matchSeq = 0;
+let previewSeq = 0;
 
 const enabledProfiles = computed(() =>
   profiles.value.filter((profile) => profile.enabled),
@@ -83,9 +86,22 @@ const currentVersionSync = computed<VersionExternalSync | null>(() => {
 
 const boundWork = computed(() => syncOverview.value?.boundWork ?? null);
 
-const canBuildOrPush = computed(() => {
+const hasUncertainPending = computed(() => {
+  const row = currentVersionSync.value;
+  if (!row || !row.pendingSnapshotJson || row.svRevision < 1) return false;
+  if (row.lastPushedRevision !== null && row.lastPushedRevision >= row.svRevision) return false;
+  if (row.lastPushStatus !== "pending" && row.lastPushStatus !== "error") return false;
+  return row.lastHttpStatus === null || row.lastHttpStatus >= 500 || row.lastHttpStatus === 200;
+});
+
+const canCreateFreshPush = computed(() => {
   if (!selectedProfile.value) return false;
   return Boolean(boundWork.value || allowCreateDraftWork.value);
+});
+
+const canBuildOrPush = computed(() => {
+  if (!selectedProfile.value) return false;
+  return Boolean(canCreateFreshPush.value || hasUncertainPending.value);
 });
 
 const formattedPreviewJson = computed(() =>
@@ -161,42 +177,74 @@ async function runMatch() {
     toast.error("请输入作品标题、短名或作品 ID");
     return;
   }
+  const seq = ++matchSeq;
+  const reqProjectId = props.projectId;
+  const reqProfileId = selectedProfileId.value;
   matching.value = true;
   errorMessage.value = "";
   matchResult.value = null;
+  matchResultContext.value = null;
   try {
-    matchResult.value = await externalConnectorApi.matchWork({
-      profileId: selectedProfileId.value,
+    const result = await externalConnectorApi.matchWork({
+      profileId: reqProfileId,
       title: matchMode.value === "title" ? query : null,
       slug: matchMode.value === "slug" ? query : null,
       workId: matchMode.value === "workId" ? query : null,
     });
+    if (
+      seq !== matchSeq ||
+      props.projectId !== reqProjectId ||
+      selectedProfileId.value !== reqProfileId
+    ) {
+      return;
+    }
+    matchResult.value = result;
+    matchResultContext.value = { projectId: reqProjectId, profileId: reqProfileId };
   } catch (error) {
-    errorMessage.value = describeError(error);
+    if (
+      seq === matchSeq &&
+      props.projectId === reqProjectId &&
+      selectedProfileId.value === reqProfileId
+    ) {
+      errorMessage.value = describeError(error);
+    }
   } finally {
-    matching.value = false;
+    if (seq === matchSeq) matching.value = false;
   }
 }
 
 async function bindMatchedWork() {
   if (!selectedProfileId.value || !matchResult.value || bindingBusy.value) return;
+  if (
+    !matchResultContext.value ||
+    matchResultContext.value.projectId !== props.projectId ||
+    matchResultContext.value.profileId !== selectedProfileId.value
+  ) {
+    matchResult.value = null;
+    matchResultContext.value = null;
+    toast.error("当前连接器环境或项目已切换，请重新匹配远端作品后再绑定");
+    return;
+  }
+  const reqProjectId = props.projectId;
+  const reqProfileId = selectedProfileId.value;
+  const matched = matchResult.value;
   bindingBusy.value = true;
   errorMessage.value = "";
   try {
     // Work-only binding: intentionally leave projectVersionId & externalVersionId null
     // so we never accidentally bind a local version to the remote work's currentVersionId.
     await externalConnectorApi.bindProjectWork({
-      projectId: props.projectId,
-      profileId: selectedProfileId.value,
-      externalWorkId: matchResult.value.workId,
-      externalWorkSlug: matchResult.value.workSlug,
-      externalWorkTitle:
-        matchResult.value.titleCn || matchResult.value.titleOriginal || null,
-      editorialStatus: matchResult.value.editorialStatus,
+      projectId: reqProjectId,
+      profileId: reqProfileId,
+      externalWorkId: matched.workId,
+      externalWorkSlug: matched.workSlug,
+      externalWorkTitle: matched.titleCn || matched.titleOriginal || null,
+      editorialStatus: matched.editorialStatus,
       projectVersionId: null,
       externalVersionId: null,
     });
     matchResult.value = null;
+    matchResultContext.value = null;
     preview.value = null;
     toast.success("已在该连接器环境绑定远端作品（未绑定特定版本）");
     await reloadOverviewOnly();
@@ -230,23 +278,43 @@ async function unbindWork() {
 
 async function buildPreview(forceNewRevision = false) {
   if (!selectedProfileId.value || previewing.value) return;
+  const seq = ++previewSeq;
+  const reqProjectId = props.projectId;
+  const reqVersionId = props.projectVersionId;
+  const reqProfileId = selectedProfileId.value;
   previewing.value = true;
   errorMessage.value = "";
   try {
-    preview.value = await externalConnectorApi.previewVersionPush({
-      projectId: props.projectId,
-      projectVersionId: props.projectVersionId,
-      profileId: selectedProfileId.value,
+    const result = await externalConnectorApi.previewVersionPush({
+      projectId: reqProjectId,
+      projectVersionId: reqVersionId,
+      profileId: reqProfileId,
       noteScope: noteScope.value,
       allowCreateDraftWork: !boundWork.value && allowCreateDraftWork.value,
       draftTitleCn: draftTitleCn.value.trim() || props.projectName || null,
       draftTitleOriginal: draftTitleOriginal.value.trim() || null,
       forceNewRevision,
     });
+    if (
+      seq !== previewSeq ||
+      props.projectId !== reqProjectId ||
+      props.projectVersionId !== reqVersionId ||
+      selectedProfileId.value !== reqProfileId
+    ) {
+      return;
+    }
+    preview.value = result;
   } catch (error) {
-    errorMessage.value = describeError(error);
+    if (
+      seq === previewSeq &&
+      props.projectId === reqProjectId &&
+      props.projectVersionId === reqVersionId &&
+      selectedProfileId.value === reqProfileId
+    ) {
+      errorMessage.value = describeError(error);
+    }
   } finally {
-    previewing.value = false;
+    if (seq === previewSeq) previewing.value = false;
   }
 }
 
@@ -303,9 +371,14 @@ function openConnectorSettings() {
 watch(
   () => [props.projectId, props.projectVersionId] as const,
   () => {
+    matchSeq += 1;
+    previewSeq += 1;
+    matching.value = false;
+    previewing.value = false;
     matchQuery.value = props.projectName;
     draftTitleCn.value = props.projectName;
     matchResult.value = null;
+    matchResultContext.value = null;
     preview.value = null;
     void loadProfilesAndOverview();
   },
@@ -313,12 +386,19 @@ watch(
 );
 
 watch(selectedProfileId, () => {
+  matchSeq += 1;
+  previewSeq += 1;
+  matching.value = false;
+  previewing.value = false;
   matchResult.value = null;
+  matchResultContext.value = null;
   preview.value = null;
   void reloadOverviewOnly();
 });
 
 watch([noteScope, allowCreateDraftWork, draftTitleCn, draftTitleOriginal], () => {
+  previewSeq += 1;
+  previewing.value = false;
   preview.value = null;
 });
 
@@ -351,7 +431,10 @@ onMounted(() => {
       <div class="sync-profile-bar">
         <label class="sync-profile-picker">
           <span>目标环境</span>
-          <select v-model="selectedProfileId" :disabled="loading || pushing">
+          <select
+            v-model="selectedProfileId"
+            :disabled="loading || matching || previewing || bindingBusy || pushing"
+          >
             <option v-for="prof in enabledProfiles" :key="prof.id" :value="prof.id">
               {{ prof.name }}（{{ prof.environmentLabel }}）
             </option>
@@ -542,11 +625,16 @@ onMounted(() => {
               推送到「{{ selectedProfile?.name }}」
             </button>
             <button
-              v-if="currentVersionSync?.lastPushStatus === 'conflict'"
+              v-if="
+                currentVersionSync?.lastPushStatus === 'conflict' ||
+                currentVersionSync?.lastPushStatus === 'error' ||
+                currentVersionSync?.lastPushStatus === 'pending' ||
+                preview?.isReplay
+              "
               type="button"
               class="secondary-action"
-              :disabled="!canBuildOrPush || !selectedProfile?.hasSecret || pushing"
-              title="在修订号冲突时递增 svRevision 重新生成快照并推送"
+              :disabled="!canCreateFreshPush || !selectedProfile?.hasSecret || pushing"
+              title="忽略未确认的冻结快照，递增 svRevision 按最新本地数据生成新修订并推送"
               @click="pushNow(true)"
             >
               强制新修订重推
@@ -558,7 +646,7 @@ onMounted(() => {
           <div class="preview-head">
             <span>
               出站快照预览 · <strong>svRevision #{{ preview.nextRevision }}</strong> ·
-              {{ preview.isReplay ? "内容未变（将原样幂等重放冻结快照）" : "将生成新修订快照" }}
+              {{ preview.isReplay ? "将原样幂等重放冻结快照" : "将生成新修订快照" }}
             </span>
             <span v-if="preview.willCreateDraftWork" class="preview-tag">含新建远端草稿</span>
           </div>

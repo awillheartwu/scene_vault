@@ -30,6 +30,8 @@ const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(2000);
 const REVISION_CONFLICT: &str = "笔记已在外部更新，请先刷新或处理冲突";
 const EXTERNAL_CONFLICT: &str =
     "检测到外部编辑器同时修改，已备份外部版本，请选择保留本地或采用外部内容";
+const LEGACY_MIGRATION_CONFLICT: &str =
+    "检测到旧版 笔记.md 与新版 笔记/总览.md 内容不一致，已保留两份文件，请先手动合并或移除多余文件后再刷新";
 
 type NoteLocks = Mutex<HashMap<String, Weak<AsyncMutex<()>>>>;
 
@@ -127,7 +129,8 @@ async fn ensure_note(
                 )
                 .await?
             } else {
-                overview_path(destination)
+                // Reconcile unopened legacy files before selecting the new overview path.
+                legacy_overview_path(destination)
             };
             changed = true;
             note = sqlx::query_as(
@@ -144,16 +147,38 @@ async fn ensure_note(
         {
             if is_legacy_overview(&note, destination) {
                 match migrate_overview(destination).await {
-                    Ok(true) => {
+                    Ok(OverviewMigration::Migrated) => {
+                        let clear_migration_conflict = note.status == "conflict"
+                            && note.error_message.as_deref() == Some(LEGACY_MIGRATION_CONFLICT);
                         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                         note = sqlx::query_as(
-                            "UPDATE project_notes SET remote_path = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND remote_path = ? RETURNING *",
-                        ).bind(path_to_string(&overview_path(destination))).bind(&note.id)
-                            .bind(&note.remote_path).fetch_one(&mut *tx).await?;
+                            "UPDATE project_notes SET remote_path = ?, status = CASE WHEN ? THEN 'pending' ELSE status END, conflict_backup_path = CASE WHEN ? THEN NULL ELSE conflict_backup_path END, error_message = CASE WHEN ? THEN NULL ELSE error_message END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND remote_path = ? RETURNING *",
+                        )
+                        .bind(path_to_string(&overview_path(destination)))
+                        .bind(clear_migration_conflict)
+                        .bind(clear_migration_conflict)
+                        .bind(clear_migration_conflict)
+                        .bind(&note.id)
+                        .bind(&note.remote_path)
+                        .fetch_one(&mut *tx)
+                        .await?;
                         tx.commit().await?;
                         changed = true;
                     }
-                    Ok(false) | Err(_) => {
+                    Ok(OverviewMigration::Conflict) => {
+                        note = sqlx::query_as(
+                            "UPDATE project_notes SET status = 'conflict', conflict_backup_path = ?, error_message = ?, next_retry_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND content_revision = ? RETURNING *",
+                        )
+                        .bind(path_to_string(&overview_path(destination)))
+                        .bind(LEGACY_MIGRATION_CONFLICT)
+                        .bind(&note.id)
+                        .bind(note.content_revision)
+                        .fetch_optional(pool)
+                        .await?
+                        .ok_or_else(|| AppError::Conflict(REVISION_CONFLICT.into()))?;
+                        changed = true;
+                    }
+                    Ok(OverviewMigration::Deferred) | Err(_) => {
                         note_log(
                             &note,
                             LogLevel::Warn,
@@ -195,33 +220,136 @@ fn is_legacy_overview(note: &ProjectNote, destination: &str) -> bool {
         })
 }
 
-async fn migrate_overview(destination: &str) -> Result<bool, AppError> {
+enum OverviewMigration {
+    Migrated,
+    Deferred,
+    Conflict,
+}
+
+// Only publish a complete, verified temporary file. Never expose a partial target.
+#[cfg(not(windows))]
+async fn publish_overview(temporary: &Path, new_path: &Path) -> Result<(), std::io::Error> {
+    tokio::fs::hard_link(temporary, new_path).await
+}
+
+#[cfg(windows)]
+async fn publish_overview(temporary: &Path, new_path: &Path) -> Result<(), std::io::Error> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileW(existing: *const u16, new_name: *const u16) -> i32;
+    }
+    let existing: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = new_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    tokio::task::spawn_blocking(move || {
+        if unsafe { MoveFileW(existing.as_ptr(), target.as_ptr()) } != 0 {
+            return Ok(());
+        }
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if matches!(code, 183 | 80) {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "overview target already exists",
+            ))
+        } else {
+            Err(std::io::Error::from_raw_os_error(code as i32))
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("overview publication interrupted"))?
+}
+
+async fn migrate_overview(destination: &str) -> Result<OverviewMigration, AppError> {
+    use std::io::ErrorKind;
+    use tokio::io::AsyncWriteExt;
+    async fn regular(path: &Path) -> Result<Option<bool>, AppError> {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(metadata) => Ok(Some(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
     let new_path = overview_path(destination);
     let legacy_path = legacy_overview_path(destination);
-    if tokio::fs::try_exists(&new_path).await? {
-        return Ok(tokio::fs::metadata(&new_path).await?.is_file());
+    let new_exists = regular(&new_path).await?;
+    let legacy_exists = regular(&legacy_path).await?;
+    if new_exists == Some(false) || legacy_exists == Some(false) {
+        return Ok(OverviewMigration::Deferred);
     }
-    if tokio::fs::try_exists(&legacy_path).await? {
-        let bytes = tokio::fs::read(&legacy_path).await?;
-        atomic_write_bytes(&new_path, &bytes).await?;
+    let Some(_) = legacy_exists else {
+        return Ok(
+            if new_exists == Some(true)
+                || (new_exists.is_none() && tokio::fs::read_dir(destination).await.is_ok())
+            {
+                OverviewMigration::Migrated
+            } else {
+                OverviewMigration::Deferred
+            },
+        );
+    };
+    let bytes = tokio::fs::read(&legacy_path).await?;
+    if new_exists.is_some() {
         if tokio::fs::read(&new_path).await? != bytes {
-            return Err(AppError::Io(std::io::Error::other(
-                "note migration verification failed",
-            )));
+            log_service::warn("notes.sync", "overview files differ; both preserved");
+            return Ok(OverviewMigration::Conflict);
         }
-        // An external editor may still have changed the original during the copy.
-        if tokio::fs::read(&legacy_path).await? != bytes
-            || tokio::fs::remove_file(&legacy_path).await.is_err()
+    } else {
+        let parent = new_path.parent().expect("overview parent");
+        tokio::fs::create_dir_all(parent).await?;
+        if tokio::fs::symlink_metadata(parent)
+            .await?
+            .file_type()
+            .is_symlink()
         {
-            log_service::warn(
-                "notes.sync",
-                "legacy overview removal failed; original preserved",
-            );
+            return Ok(OverviewMigration::Deferred);
         }
-        return Ok(true);
+        let temporary = parent.join(format!(".scene-vault-note-{}.partial", Uuid::new_v4()));
+        let publication = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .await?;
+            file.write_all(&bytes).await?;
+            file.flush().await?;
+            drop(file);
+            if tokio::fs::read(&temporary).await? != bytes {
+                return Err(AppError::Io(std::io::Error::other(
+                    "note migration verification failed",
+                )));
+            }
+            match publish_overview(&temporary, &new_path).await {
+                Ok(()) => Ok(true),
+                Err(_) => Ok(false),
+            }
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&temporary).await;
+        if !publication? {
+            return Ok(OverviewMigration::Deferred);
+        }
     }
-    // An offline share must not be mistaken for an empty, reachable destination.
-    Ok(tokio::fs::read_dir(destination).await.is_ok())
+    if tokio::fs::read(&new_path).await? != bytes {
+        return Ok(OverviewMigration::Deferred);
+    }
+    let legacy_unchanged = regular(&legacy_path).await.ok() == Some(Some(true))
+        && tokio::fs::read(&legacy_path)
+            .await
+            .is_ok_and(|current| current == bytes);
+    if !legacy_unchanged {
+        log_service::warn("notes.sync", "legacy overview changed; original preserved");
+        return Ok(OverviewMigration::Deferred);
+    }
+    if tokio::fs::remove_file(&legacy_path).await.is_err() {
+        log_service::warn(
+            "notes.sync",
+            "legacy overview removal failed; retry required",
+        );
+        return Ok(OverviewMigration::Deferred);
+    }
+    Ok(OverviewMigration::Migrated)
 }
 
 fn safe_stem(label: &str, version_id: &str) -> String {
@@ -400,9 +528,48 @@ pub async fn refresh_from_disk(
     Ok(refreshed)
 }
 
+pub(crate) async fn refresh_for_external_push(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    project_id: &str,
+    project_version_id: Option<&str>,
+) -> Result<Option<ProjectNote>, AppError> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_notes WHERE project_id = ? AND project_version_id IS ?)")
+        .bind(project_id).bind(project_version_id).fetch_one(pool).await?;
+    if !exists {
+        if project_version_id.is_some() {
+            return Ok(None);
+        }
+        let destination: Option<String> =
+            sqlx::query_scalar("SELECT destination_directory FROM projects WHERE id = ?")
+                .bind(project_id)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| AppError::NotFound("project".into()))?;
+        let Some(destination) = destination.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let legacy = tokio::fs::try_exists(legacy_overview_path(destination)).await?;
+        let current = tokio::fs::try_exists(overview_path(destination)).await?;
+        if !legacy && !current {
+            return Ok(None);
+        }
+    }
+    refresh_from_disk(
+        pool,
+        app,
+        GetProjectNoteInput {
+            project_id: project_id.into(),
+            project_version_id: project_version_id.map(str::to_owned),
+        },
+    )
+    .await
+    .map(Some)
+}
+
 pub async fn sync_once(pool: &SqlitePool, app: Option<&AppHandle>) -> Result<bool, AppError> {
     let candidate: Option<ProjectNote> = sqlx::query_as(
-        "SELECT n.* FROM project_notes n JOIN projects p ON p.id = n.project_id WHERE ((n.status IN ('pending', 'failed') AND (n.next_retry_at IS NULL OR n.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) OR (n.status = 'local_only' AND p.destination_directory IS NOT NULL AND trim(p.destination_directory) != '')) ORDER BY n.updated_at, n.id LIMIT 1",
+        "SELECT n.* FROM project_notes n JOIN projects p ON p.id = n.project_id WHERE ((n.status IN ('pending', 'failed') AND (n.next_retry_at IS NULL OR n.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) OR (n.project_version_id IS NULL AND n.remote_path IS NOT NULL AND n.status = 'synced' AND p.destination_directory IS NOT NULL AND trim(p.destination_directory) != '' AND (n.next_retry_at IS NULL OR n.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AND lower(replace(n.remote_path, '\\', '/')) = lower(replace(rtrim(p.destination_directory, '/\\') || '/笔记.md', '\\', '/'))) OR (n.status = 'local_only' AND p.destination_directory IS NOT NULL AND trim(p.destination_directory) != '')) ORDER BY n.updated_at, n.id LIMIT 1",
     ).fetch_optional(pool).await?;
     let Some(candidate) = candidate else {
         return Ok(false);
@@ -424,7 +591,7 @@ pub async fn sync_once(pool: &SqlitePool, app: Option<&AppHandle>) -> Result<boo
         "SELECT EXISTS(SELECT 1 FROM project_notes WHERE id = ? AND status IN ('pending', 'failed') AND (next_retry_at IS NULL OR next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
     ).bind(&note.id).fetch_one(pool).await?;
     if !due {
-        return Ok(false);
+        return Ok(candidate.remote_path != note.remote_path);
     }
     let synced = sync_note(pool, &note, false).await?;
     emit_updated(app, &synced);
@@ -617,6 +784,14 @@ pub async fn resolve_conflict(
     .await?;
     if note.status != "conflict" {
         return Err(AppError::Validation("当前笔记没有待处理的冲突".into()));
+    }
+    if note.error_message.as_deref() == Some(LEGACY_MIGRATION_CONFLICT)
+        || note
+            .destination_directory
+            .as_deref()
+            .is_some_and(|destination| is_legacy_overview(&note, destination))
+    {
+        return Err(AppError::Validation(LEGACY_MIGRATION_CONFLICT.into()));
     }
     let remote = Path::new(note.remote_path.as_deref().ok_or_else(unconfigured)?);
     let result = async {

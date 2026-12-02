@@ -13,7 +13,7 @@ use tauri::AppHandle;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::credential_store_service;
+use super::{credential_store_service, install_metrics_service, notes_service};
 use crate::{
     error::AppError,
     models::{external_connector::*, version::ProjectVersion},
@@ -80,6 +80,15 @@ pub fn validate_base_url(value: &str) -> Result<String, AppError> {
         return Err(validation(
             "连接器地址必须含主机，且不能含账号密码、查询参数或片段",
         ));
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if url.scheme() == "http" && !loopback {
+        return Err(validation("远端连接器地址必须使用 HTTPS，仅本机回环地址（localhost / 127.0.0.1 / [::1]）允许使用 HTTP"));
     }
     Ok(url.as_str().trim_end_matches('/').into())
 }
@@ -276,6 +285,7 @@ pub async fn test_external_connector_profile(
 ) -> Result<ExternalConnectorHealth, AppError> {
     let _guard = OPERATIONS.lock().await;
     let profile = profile(pool, profile_id).await?;
+    validate_base_url(&profile.base_url)?;
     let secret = token(app, &profile)?;
     let mut http_status = None;
     let mut protocol = None;
@@ -337,6 +347,7 @@ pub async fn match_external_work(
 ) -> Result<ExternalWorkMatchResult, AppError> {
     let _guard = OPERATIONS.lock().await;
     let profile = profile(pool, &input.profile_id).await?;
+    validate_base_url(&profile.base_url)?;
     let secret = token(app, &profile)?;
     let mut query = Vec::new();
     for (key, value) in [
@@ -565,6 +576,91 @@ struct Prepared {
     work_title: String,
 }
 
+fn uncertain_pending(row: &VersionExternalSync) -> bool {
+    row.pending_snapshot_json.is_some()
+        && row.sv_revision >= 1
+        && row
+            .last_pushed_revision
+            .is_none_or(|pushed| pushed < row.sv_revision)
+        && matches!(row.last_push_status.as_deref(), Some("pending" | "error"))
+        && row
+            .last_http_status
+            .is_none_or(|code| code >= 500 || code == 200)
+}
+
+// Reconcile before opening the snapshot transaction; retries use their frozen body.
+async fn reconcile_push_note(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    input: &PushExternalVersionInput,
+) -> Result<Vec<String>, AppError> {
+    let sync: Option<VersionExternalSync> = sqlx::query_as(
+        "SELECT * FROM version_external_syncs WHERE project_version_id = ? AND profile_id = ?",
+    )
+    .bind(&input.project_version_id)
+    .bind(&input.profile_id)
+    .fetch_optional(pool)
+    .await?;
+    if !input.force_new_revision && sync.as_ref().is_some_and(uncertain_pending) {
+        return Ok(Vec::new());
+    }
+    install_metrics_service::repair_incomplete_version_metrics_if_needed(
+        pool,
+        &input.project_id,
+        Some(&input.project_version_id),
+    )
+    .await?;
+    let version_id = match input.note_scope {
+        ExternalNoteScope::None => return Ok(Vec::new()),
+        ExternalNoteScope::Project => None,
+        ExternalNoteScope::Version => Some(input.project_version_id.as_str()),
+    };
+    let fallback = "归档目录暂不可达，本次随记取自本地数据库副本";
+    match notes_service::refresh_for_external_push(pool, app, &input.project_id, version_id).await {
+        Ok(Some(note)) if note.status == "conflict" => Err(AppError::Conflict(
+            "所选随记存在未处理的外部编辑冲突，请先在随记面板解决冲突后再预览或推送".into(),
+        )),
+        Ok(Some(note))
+            if matches!(note.status.as_str(), "pending" | "failed")
+                && note.error_message.is_some() =>
+        {
+            Ok(vec![fallback.into()])
+        }
+        Err(AppError::Io(_)) => Ok(vec![fallback.into()]),
+        Err(error) => Err(error),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn validate_frozen_privacy(payload: &ExternalVersionPayload) -> Result<(), AppError> {
+    let mut warnings = Vec::new();
+    for field in [
+        payload.notes.as_deref(),
+        payload.version_label.as_deref(),
+        payload.script_version.as_deref(),
+        payload
+            .create_draft_work
+            .as_ref()
+            .map(|work| work.title_cn.as_str()),
+        payload
+            .create_draft_work
+            .as_ref()
+            .and_then(|work| work.title_original.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = sanitize_outbound_notes(field, &mut warnings);
+    }
+    if let Some(directory) = payload.source_directory_name.as_deref() {
+        let _ = sanitize_directory_name(Some(directory), &mut warnings);
+    }
+    if !warnings.is_empty() {
+        return Err(validation("待重放的旧冻结快照未通过当前隐私脱敏校验，请点击「强制新修订重推」以按最新脱敏规则生成新修订"));
+    }
+    Ok(())
+}
+
 async fn prepare(
     connection: &mut SqliteConnection,
     input: &PushExternalVersionInput,
@@ -574,6 +670,44 @@ async fn prepare(
     let version = require_version(connection, &input.project_id, &input.project_version_id).await?;
     let bound_work = binding(connection, &input.project_id, &input.profile_id).await?;
     let sync = sync_row(connection, &input.project_version_id, &input.profile_id).await?;
+    if !input.force_new_revision {
+        if let Some(row) = sync.as_ref().filter(|row| uncertain_pending(row)) {
+            let raw_json = row.pending_snapshot_json.clone().ok_or_else(json_error)?;
+            let frozen: ExternalVersionPayload = from_json(&raw_json)?;
+            let fingerprint = content_fingerprint(&frozen)?;
+            if frozen.sv_revision != row.sv_revision
+                || row.pending_content_fingerprint.as_deref() != Some(fingerprint.as_str())
+            {
+                return Err(validation("本地待发快照修订号不一致，请强制生成新修订"));
+            }
+            validate_frozen_privacy(&frozen)?;
+            let work_title = frozen
+                .create_draft_work
+                .as_ref()
+                .map(|work| work.title_cn.clone())
+                .or_else(|| {
+                    bound_work
+                        .as_ref()
+                        .and_then(|work| work.external_work_title.clone())
+                })
+                .unwrap_or(project_name);
+            let warning = format!("正在重放上次未确认结果的冻结待发快照（修订 #{}）；如需放弃并按当前数据生成新修订请点击「强制新修订重推」", row.sv_revision);
+            return Ok(Prepared {
+                preview: ExternalVersionPushPreview {
+                    sv_version_id,
+                    will_create_draft_work: frozen.create_draft_work.is_some(),
+                    payload: from_json(&raw_json)?,
+                    sanitization_warnings: vec![warning],
+                    content_fingerprint: fingerprint,
+                    is_replay: true,
+                    next_revision: row.sv_revision,
+                    bound_work,
+                },
+                raw_json,
+                work_title,
+            });
+        }
+    }
     let mut warnings = Vec::new();
     let mut title = bound_work
         .as_ref()
@@ -664,12 +798,13 @@ async fn prepare(
     };
     let fingerprint = content_fingerprint(&payload)?;
     let revision = sync.as_ref().map_or(0, |row| row.sv_revision);
-    let replay = !input.force_new_revision
-        && sync.as_ref().is_some_and(|row| {
-            row.pending_snapshot_json.is_some()
-                && row.pending_content_fingerprint.as_deref() == Some(fingerprint.as_str())
-                && row.sv_revision >= 1
-        });
+    let uncertain = sync.as_ref().is_some_and(uncertain_pending);
+    let exact_fingerprint_match = sync.as_ref().is_some_and(|row| {
+        row.pending_snapshot_json.is_some()
+            && row.pending_content_fingerprint.as_deref() == Some(fingerprint.as_str())
+            && row.sv_revision >= 1
+    });
+    let replay = !input.force_new_revision && (uncertain || exact_fingerprint_match);
     let next_revision = if replay {
         revision
     } else {
@@ -686,14 +821,28 @@ async fn prepare(
         serde_json::to_string(&payload).map_err(|_| json_error())?
     };
     let frozen: ExternalVersionPayload = from_json(&raw_json)?;
-    if frozen.sv_revision != next_revision || content_fingerprint(&frozen)? != fingerprint {
+    let frozen_fingerprint = content_fingerprint(&frozen)?;
+    let expected_fingerprint = if replay {
+        sync.as_ref()
+            .and_then(|row| row.pending_content_fingerprint.as_deref())
+            .ok_or_else(json_error)?
+    } else {
+        fingerprint.as_str()
+    };
+    if frozen.sv_revision != next_revision || frozen_fingerprint != expected_fingerprint {
         return Err(validation("本地待发快照修订号不一致，请强制生成新修订"));
+    }
+    if replay {
+        validate_frozen_privacy(&frozen)?;
+    }
+    if replay && uncertain && frozen_fingerprint != fingerprint {
+        warnings.push(format!("存在上次未确认结果的待发快照（修订 #{}），默认原样重放以确保幂等；如需推送最新本地改动请点击「强制新修订重推」", next_revision));
     }
     let preview = ExternalVersionPushPreview {
         sv_version_id,
         payload: from_json(&raw_json)?,
         sanitization_warnings: warnings,
-        content_fingerprint: fingerprint,
+        content_fingerprint: frozen_fingerprint,
         is_replay: replay,
         next_revision,
         will_create_draft_work: frozen.create_draft_work.is_some(),
@@ -708,11 +857,15 @@ async fn prepare(
 
 pub async fn preview_external_version_push(
     pool: &SqlitePool,
+    app: Option<&AppHandle>,
     input: PushExternalVersionInput,
 ) -> Result<ExternalVersionPushPreview, AppError> {
+    let _guard = OPERATIONS.lock().await;
     profile(pool, &input.profile_id).await?;
+    let warnings = reconcile_push_note(pool, app, &input).await?;
     let mut tx = pool.begin().await?;
-    let result = prepare(&mut tx, &input).await?;
+    let mut result = prepare(&mut tx, &input).await?;
+    result.preview.sanitization_warnings.extend(warnings);
     tx.commit().await?;
     Ok(result.preview)
 }
@@ -740,7 +893,38 @@ fn validate_push_response(
     result: &ExternalVersionPushResult,
     version_id: &str,
     revision: i64,
+    expected_work_id: Option<&str>,
+    expected_version_id: Option<&str>,
 ) -> Result<(), AppError> {
+    if expected_work_id.is_some_and(|expected| result.work_id != expected) {
+        return Err(json_error());
+    }
+    match (
+        expected_version_id,
+        result.redirected_from_version_id.as_deref(),
+    ) {
+        (Some(expected), Some(from)) => {
+            if from != expected
+                || !result
+                    .version_history_id
+                    .as_deref()
+                    .is_some_and(|id| id != from)
+            {
+                return Err(json_error());
+            }
+        }
+        (Some(expected), None) => {
+            if result
+                .version_history_id
+                .as_deref()
+                .is_some_and(|id| id != expected)
+            {
+                return Err(json_error());
+            }
+        }
+        (None, Some(_)) => return Err(json_error()),
+        (None, None) => {}
+    }
     if result.sv_version_id != version_id
         || result.sv_revision != revision
         || revision < 1
@@ -770,12 +954,15 @@ pub async fn push_external_version(
 ) -> Result<ExternalVersionPushResult, AppError> {
     let _guard = OPERATIONS.lock().await;
     let profile = profile(pool, &input.profile_id).await?;
+    validate_base_url(&profile.base_url)?;
     let secret = token(app, &profile)?;
     let client = client()?;
+    let warnings = reconcile_push_note(pool, app, &input).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_version(&mut tx, &input.project_id, &input.project_version_id).await?;
     ensure_sync(&mut tx, &input).await?;
     let mut prepared = prepare(&mut tx, &input).await?;
+    prepared.preview.sanitization_warnings.extend(warnings);
     if !prepared.preview.is_replay {
         let mut payload: ExternalVersionPayload = from_json(&prepared.raw_json)?;
         payload.pushed_at = now();
@@ -785,6 +972,7 @@ pub async fn push_external_version(
         .bind(prepared.preview.next_revision).bind(&prepared.raw_json).bind(&prepared.preview.content_fingerprint).bind(now()).bind(&input.project_version_id).bind(&input.profile_id).execute(&mut *tx).await?;
     tx.commit().await?;
     let revision = prepared.preview.next_revision;
+    let frozen: ExternalVersionPayload = from_json(&prepared.raw_json)?;
     let request = client
         .put(format!(
             "{}/integrations/sv/playthroughs/{}",
@@ -818,7 +1006,15 @@ pub async fn push_external_version(
             .await?)
         }
     };
-    if validate_push_response(&result, &prepared.preview.sv_version_id, revision).is_err() {
+    if validate_push_response(
+        &result,
+        &prepared.preview.sv_version_id,
+        revision,
+        frozen.work_id.as_deref(),
+        frozen.version_id.as_deref(),
+    )
+    .is_err()
+    {
         return Err(record_failure(
             pool,
             &input,

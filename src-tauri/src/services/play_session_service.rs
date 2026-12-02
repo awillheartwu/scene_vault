@@ -196,7 +196,14 @@ pub async fn stop_tracking(
     if let Some(sender) = sender {
         let _ = sender.send(true);
         // The receiver is dropped only after final persistence and metrics ingestion.
-        sender.closed().await;
+        if tokio::time::timeout(Duration::from_secs(10), sender.closed())
+            .await
+            .is_err()
+        {
+            return Err(AppError::Validation(
+                "已发送停止追踪信号，但终态落盘超时，后台仍在重试，请稍后刷新查看".into(),
+            ));
+        }
     }
     if let Some(row) = checkpoint(
         pool,
@@ -333,6 +340,7 @@ pub async fn spawn_and_track(
             if !alive {
                 // Freeze the final elapsed value while retrying persistence.
                 // A transient busy/IO error must not leave an orphan running row.
+                let mut failures = 0usize;
                 while !pool.is_closed() {
                     match checkpoint(
                         &pool,
@@ -352,7 +360,12 @@ pub async fn spawn_and_track(
                         }
                         Err(error) => {
                             log_service::warn("play_session.finalize", error.to_string());
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            failures = failures.saturating_add(1);
+                            if failures == 8 {
+                                log_service::error("play_session.finalize", "final persistence still failing; retaining frozen checkpoint and retrying");
+                            }
+                            let delay = [2, 4, 8, 15, 30][(failures - 1).min(4)];
+                            tokio::time::sleep(Duration::from_secs(delay)).await;
                         }
                     }
                 }

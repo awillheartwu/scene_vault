@@ -172,8 +172,57 @@ pub async fn delete_version(
     pool: &SqlitePool,
     input: DeleteProjectVersionInput,
 ) -> Result<(), AppError> {
+    const MISSING_NOTE: &str = "该版本存在非空随记，但无法确认磁盘上的 Markdown 文件仍存在（可能已被外部删除或归档目录离线）。请先备份或在确认框中明确放弃随记后再删除";
+    const UNSYNCED_NOTE: &str = "该版本存在尚未同步到磁盘的随记内容，请先同步或备份后再删除，或在确认框中明确放弃未同步随记";
+    let preflight: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT content, status, remote_path FROM project_notes WHERE project_id = ? AND project_version_id = ?",
+    ).bind(&input.project_id).bind(&input.version_id).fetch_optional(pool).await?;
+    let mut verified_copy: Option<(String, String)> = None;
+    if let Some((content, status, path)) = &preflight {
+        if !content.trim().is_empty() && !input.confirm_discard_unsynced_note {
+            if status != "synced" {
+                return Err(AppError::Validation(UNSYNCED_NOTE.into()));
+            }
+            if let Some(path) = path {
+                let is_regular_file = tokio::fs::symlink_metadata(path)
+                    .await
+                    .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink());
+                if is_regular_file
+                    && tokio::fs::read_to_string(path)
+                        .await
+                        .is_ok_and(|disk| disk == *content)
+                {
+                    verified_copy = Some((path.clone(), content.clone()));
+                }
+            }
+            if verified_copy.is_none() {
+                return Err(AppError::Validation(MISSING_NOTE.into()));
+            }
+        }
+    }
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_version(&mut transaction, &input.project_id, &input.version_id).await?;
+    let note: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT content, status, remote_path FROM project_notes WHERE project_id = ? AND project_version_id = ?",
+    ).bind(&input.project_id).bind(&input.version_id).fetch_optional(&mut *transaction).await?;
+    if let Some((content, status, path)) = note {
+        if !content.trim().is_empty() && !input.confirm_discard_unsynced_note {
+            if status != "synced" {
+                return Err(AppError::Validation(UNSYNCED_NOTE.into()));
+            }
+            // A newly created, edited, or relocated note was not verified before this transaction.
+            let verified =
+                verified_copy
+                    .as_ref()
+                    .is_some_and(|(verified_path, verified_content)| {
+                        path.as_deref() == Some(verified_path.as_str())
+                            && content == *verified_content
+                    });
+            if !verified {
+                return Err(AppError::Validation(MISSING_NOTE.into()));
+            }
+        }
+    }
     sqlx::query("DELETE FROM project_versions WHERE project_id = ? AND id = ?")
         .bind(input.project_id)
         .bind(input.version_id)
@@ -330,6 +379,24 @@ pub async fn bind_installation(
     pool: &SqlitePool,
     input: BindVersionInstallationInput,
 ) -> Result<ProjectVersionInstallation, AppError> {
+    let validated_directory = if input.engine_integration_id.is_none() {
+        let directory = input
+            .install_directory
+            .as_deref()
+            .ok_or_else(|| AppError::Validation("请选择安装目录或引擎安装".into()))?;
+        if !Path::new(directory).is_absolute() {
+            return Err(AppError::Validation("安装目录必须为本地绝对路径".into()));
+        }
+        let metadata = tokio::fs::symlink_metadata(directory).await?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(AppError::Validation("请选择实际的安装目录".into()));
+        }
+        Some(capture_service::path_to_string(
+            &tokio::fs::canonicalize(directory).await?,
+        ))
+    } else {
+        None
+    };
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_project(&mut transaction, &input.project_id).await?;
     if let Some(id) = &input.project_version_id {
@@ -353,18 +420,7 @@ pub async fn bind_installation(
         }
         root
     } else {
-        let directory = input
-            .install_directory
-            .as_deref()
-            .ok_or_else(|| AppError::Validation("请选择安装目录或引擎安装".into()))?;
-        if !Path::new(directory).is_absolute() {
-            return Err(AppError::Validation("安装目录必须为本地绝对路径".into()));
-        }
-        let metadata = tokio::fs::symlink_metadata(directory).await?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(AppError::Validation("请选择实际的安装目录".into()));
-        }
-        capture_service::path_to_string(&tokio::fs::canonicalize(directory).await?)
+        validated_directory.expect("validated local installation")
     };
     let row = ensure_installation(
         &mut transaction,
@@ -373,17 +429,19 @@ pub async fn bind_installation(
         input.engine_integration_id.as_deref(),
     )
     .await?;
+    let departed_script = row.detected_script_version.clone();
     let previous_version_id = row.project_version_id;
     let version_changed = previous_version_id != input.project_version_id;
     let row: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET project_version_id = ?, metrics_inclusion = CASE WHEN ? THEN 'auto' ELSE metrics_inclusion END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *")
         .bind(&input.project_version_id).bind(version_changed).bind(row.id).fetch_one(&mut *transaction).await?;
     if version_changed {
         if let Some(id) = previous_version_id.as_deref() {
-            install_metrics_service::recompute_version_metrics(
+            install_metrics_service::recompute_version_metrics_with_departed_script(
                 &mut transaction,
                 &input.project_id,
                 id,
                 false,
+                departed_script.as_deref(),
             )
             .await?;
         }
@@ -391,38 +449,36 @@ pub async fn bind_installation(
     install_metrics_service::backfill_version(&mut transaction, &row).await?;
     if input.add_capture_source {
         let source_norm = normalized_path(&directory);
-        let sources: Vec<String> = sqlx::query_scalar(
-            "SELECT directory FROM project_source_directories WHERE project_id = ?",
+        let destination: Option<String> =
+            sqlx::query_scalar("SELECT destination_directory FROM projects WHERE id = ?")
+                .bind(&input.project_id)
+                .fetch_one(&mut *transaction)
+                .await?;
+        if destination.as_deref().is_some_and(|destination| {
+            let destination = normalized_path(destination);
+            inside(&source_norm, &destination) || inside(&destination, &source_norm)
+        }) {
+            return Err(AppError::Validation(
+                "安装目录与归档目录不能互相包含，无法同时加入截图来源".into(),
+            ));
+        }
+        let sources: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT id, directory, enabled FROM project_source_directories WHERE project_id = ?",
         )
         .bind(&input.project_id)
         .fetch_all(&mut *transaction)
         .await?;
-        if !sources
+        if let Some((id, _, enabled)) = sources
             .iter()
-            .any(|source| normalized_path(source) == source_norm)
+            .find(|(_, path, _)| normalized_path(path) == source_norm)
         {
-            let destination: Option<String> =
-                sqlx::query_scalar("SELECT destination_directory FROM projects WHERE id = ?")
-                    .bind(&input.project_id)
-                    .fetch_one(&mut *transaction)
-                    .await?;
-            let overlaps = destination.as_deref().is_some_and(|destination| {
-                let destination_norm = normalized_path(destination);
-                let src = Path::new(&source_norm);
-                let dest = Path::new(&destination_norm);
-                capture_service::path_is_within(src, dest)
-                    || capture_service::path_is_within(dest, src)
-            });
-            if overlaps {
-                log_service::warn(
-                    "project_version.bind_installation",
-                    "未添加截图来源：安装目录与归档目录不能互相包含",
-                );
-            } else {
-                sqlx::query("INSERT INTO project_source_directories (id, project_id, directory, enabled) VALUES (?, ?, ?, 1)")
-                    .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&directory)
-                    .execute(&mut *transaction).await?;
+            if *enabled == 0 {
+                sqlx::query("UPDATE project_source_directories SET enabled = 1 WHERE id = ? AND project_id = ?")
+                    .bind(id).bind(&input.project_id).execute(&mut *transaction).await?;
             }
+        } else {
+            sqlx::query("INSERT INTO project_source_directories (id, project_id, directory, enabled) VALUES (?, ?, ?, 1)")
+                .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&directory).execute(&mut *transaction).await?;
         }
     }
     transaction.commit().await?;
@@ -619,6 +675,8 @@ pub async fn get_overview(
     if let Err(error) = install_metrics_service::ingest_project_metrics(pool, project_id).await {
         log_service::warn("version.metrics", error.to_string());
     }
+    install_metrics_service::repair_incomplete_version_metrics_if_needed(pool, project_id, None)
+        .await?;
     let versions: Vec<ProjectVersion> = sqlx::query_as(
         "SELECT * FROM project_versions WHERE project_id = ? ORDER BY sort_order, created_at, id",
     )
@@ -637,7 +695,7 @@ pub async fn get_overview(
         WITH captures AS (
             SELECT c.project_version_id, c.classification,
                 (c.status = 'completed' AND c.destination_path IS NOT NULL
-                    AND c.destination_file_state != 'missing') AS archived,
+                    AND c.destination_file_state NOT IN ('missing', 'replaced')) AS archived,
                 CAST(json_extract(f.destination_json, '$.bytes') AS INTEGER) AS bytes
             FROM capture_items c
             LEFT JOIN capture_image_facts f ON f.capture_item_id = c.id
@@ -662,6 +720,12 @@ pub async fn get_overview(
         .bind(project_id).fetch_all(pool).await?;
     let integration_details: Vec<(String, String, Option<String>, String)> = sqlx::query_as("SELECT id, engine, engine_version, bridge_version FROM project_engine_integrations WHERE project_id = ?")
         .bind(project_id).fetch_all(pool).await?;
+    let notes: Vec<crate::models::project_note::ProjectNote> = sqlx::query_as(
+        "SELECT * FROM project_notes WHERE project_id = ? AND project_version_id IS NOT NULL",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
     let active_version_id = versions
         .iter()
         .find(|row| row.is_active)
@@ -717,7 +781,23 @@ pub async fn get_overview(
                 .iter()
                 .find(|row| row.project_version_id.as_ref() == Some(&version.id))
                 .unwrap_or(&empty_play);
+            let note = notes
+                .iter()
+                .find(|row| row.project_version_id.as_ref() == Some(&version.id));
+            let has_note_content = note.is_some_and(|row| !row.content.trim().is_empty());
             ProjectVersionSummary {
+                has_note_content,
+                has_unsynced_note: has_note_content
+                    && note.is_some_and(|row| row.status != "synced"),
+                note_remote_path: note.and_then(|row| row.remote_path.clone()),
+                included_metrics_measured_count: associated
+                    .iter()
+                    .filter(|row| {
+                        row.status == "present"
+                            && row.metrics_inclusion == "included"
+                            && row.detected_dialogue_count.is_some()
+                    })
+                    .count() as i64,
                 play_session_count: play.count,
                 total_raw_play_seconds: play.raw,
                 total_idle_deduction_seconds: play.idle,
@@ -861,7 +941,11 @@ async fn scan_unregistered(
             Ok(metadata) if is_link(&metadata) => continue,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) if !is_install_directory => continue,
+            Err(_) if !is_install_directory => {
+                return Err(AppError::Validation(
+                    "安装目录内的截图来源子目录无法完整读取，不能确认截图是否安全".into(),
+                ))
+            }
             Err(_) => {
                 return Err(AppError::Validation(
                     "安装目录无法读取，请恢复访问后重试".into(),
@@ -871,7 +955,11 @@ async fn scan_unregistered(
         let mut entries = match tokio::fs::read_dir(&directory).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) if !is_install_directory => continue,
+            Err(_) if !is_install_directory => {
+                return Err(AppError::Validation(
+                    "安装目录内的截图来源子目录无法完整读取，不能确认截图是否安全".into(),
+                ))
+            }
             Err(_) => {
                 return Err(AppError::Validation(
                     "安装目录无法完整读取，不能确认截图是否安全".into(),
@@ -882,7 +970,12 @@ async fn scan_unregistered(
             let entry = match entries.next_entry().await {
                 Ok(Some(entry)) => entry,
                 Ok(None) => break,
-                Err(_) if !is_install_directory => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if !is_install_directory => {
+                    return Err(AppError::Validation(
+                        "安装目录内的截图来源子目录无法完整读取，不能确认截图是否安全".into(),
+                    ))
+                }
                 Err(_) => {
                     return Err(AppError::Validation(
                         "安装目录枚举失败，请恢复访问后重试".into(),
@@ -896,7 +989,11 @@ async fn scan_unregistered(
             let metadata = match tokio::fs::symlink_metadata(&path).await {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) if !is_install_directory => continue,
+                Err(_) if !is_install_directory => {
+                    return Err(AppError::Validation(
+                        "安装目录内的截图来源子目录无法完整读取，不能确认截图是否安全".into(),
+                    ))
+                }
                 Err(_) => {
                     return Err(AppError::Validation(
                         "安装目录文件状态无法确认，请重试预检".into(),
@@ -909,7 +1006,14 @@ async fn scan_unregistered(
             // Hash even known paths: a later screenshot can replace an archived source.
             let hash = match capture_service::sha256_file(&path).await {
                 Ok(hash) => hash,
-                Err(_) if !is_install_directory => continue,
+                Err(AppError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    continue
+                }
+                Err(_) if !is_install_directory => {
+                    return Err(AppError::Validation(
+                        "安装目录内的截图来源子目录无法完整读取，不能确认截图是否安全".into(),
+                    ))
+                }
                 Err(_) => {
                     return Err(AppError::Validation(
                         "截图内容无法读取，不能确认安装移除安全".into(),

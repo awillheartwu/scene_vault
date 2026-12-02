@@ -6,9 +6,12 @@ versions), selected, or project_version_id, then pass --plan to review/apply it.
 Existing versions are never renamed. Plans are revalidated against the database;
 regenerate them after changing source directories or importing more captures.
 Only the database and an explicitly requested plan/automatic backup are written.
+Use --repair-v5-uuids to preview/repair non-v4 version identities; versions with
+external revision history are always skipped. --apply creates a backup by default.
 """
 
 import argparse
+import copy
 import datetime
 import json
 import ntpath
@@ -540,7 +543,7 @@ def gather_facts(conn, warnings):
     candidates = conn.execute(
         "SELECT c.id, c.destination_path FROM capture_items c LEFT JOIN capture_image_facts f "
         "ON f.capture_item_id = c.id WHERE c.status = 'completed' AND c.destination_path IS NOT NULL "
-        "AND f.destination_json IS NULL ORDER BY c.id")
+        "AND c.destination_file_state = 'available' AND f.destination_json IS NULL ORDER BY c.id")
     for capture in candidates:
         value = read_image_facts(capture["destination_path"])
         if value is None:
@@ -599,7 +602,85 @@ def choose_active(conn, project):
     return max(candidates, key=lambda key: (*candidates[key], key)) if candidates else None
 
 
+def recompute_version_metrics(conn, project_id, version_id, allow_override_manual=False, departed_scripts=()):
+    """Keep the product service's three-state aggregation and manual lock rules."""
+    version = conn.execute("SELECT * FROM project_versions WHERE project_id = ? AND id = ?",
+                           (project_id, version_id)).fetchone()
+    all_installations = rows(conn, "SELECT * FROM project_version_installations WHERE project_id = ? "
+                             "AND project_version_id = ? ORDER BY created_at, id", (project_id, version_id))
+    installations = [row for row in all_installations if row["status"] == "present"]
+    if version is None or not installations:
+        return
+    locked = version["dialogue_count_source"] == "manual"
+    participants = [row for row in installations if row["metrics_inclusion"] == "included"]
+    if not participants:
+        autos = [row for row in installations if row["metrics_inclusion"] == "auto" and (
+            row["detected_dialogue_count"] is not None or (row["detected_script_version"] or "").strip())]
+        if autos:
+            participants = [max(autos, key=lambda row: (row["detected_dialogue_source"] == "bridge",
+                                                       row["metrics_detected_at"] or "", row["updated_at"], row["id"]))]
+    known_installation_scripts = {(row["detected_script_version"] or "").strip() for row in all_installations}
+    known_installation_scripts.update((script or "").strip() for script in departed_scripts)
+    known_installation_scripts.discard("")
+    current_script = (version["script_version"] or "").strip()
+    script_parts = [part.strip() for part in current_script.split(" + ") if part.strip()]
+    clear_stale_script = bool(script_parts) and all(part in known_installation_scripts for part in script_parts)
+    if not participants:
+        clear_dialogue = not locked or allow_override_manual
+        if clear_dialogue or clear_stale_script:
+            conn.execute("UPDATE project_versions SET dialogue_count = CASE WHEN ? THEN NULL ELSE dialogue_count END, "
+                         "dialogue_count_source = CASE WHEN ? THEN NULL ELSE dialogue_count_source END, "
+                         "script_version = CASE WHEN ? THEN NULL ELSE script_version END, "
+                         f"updated_at = {NOW_SQL} WHERE project_id = ? AND id = ?",
+                         (clear_dialogue, clear_dialogue, clear_stale_script, project_id, version_id))
+        return
+    multiple = len(participants) >= 2
+    if not multiple:
+        script = (participants[0]["detected_script_version"] or "").strip() or None
+        dialogue = participants[0]["detected_dialogue_count"]
+        source = participants[0]["detected_dialogue_source"]
+    else:
+        counts = [row["detected_dialogue_count"] for row in participants]
+        dialogue, source = None, None
+        if all(count is not None for count in counts):
+            dialogue = sum(counts)
+            if not -(2 ** 63) <= dialogue < 2 ** 63:
+                raise ValueError("汇总对话块数量超出范围")
+            source = "bridge" if all(row["detected_dialogue_source"] == "bridge" for row in participants) else "static_estimate"
+        scripts = list(dict.fromkeys(row["detected_script_version"].strip() for row in participants
+                                    if (row["detected_script_version"] or "").strip()))
+        script = None if not scripts else scripts[0] if len(scripts) == 1 else " + ".join(scripts)[:120]
+    update_dialogue = allow_override_manual or not locked
+    update_script = (script is not None and (allow_override_manual or not (version["script_version"] or "").strip()
+                                            or source == "bridge" or multiple or not locked)) or (script is None and clear_stale_script)
+    if update_dialogue or update_script:
+        conn.execute("UPDATE project_versions SET script_version = CASE WHEN ? THEN ? ELSE script_version END, "
+                     "dialogue_count = CASE WHEN ? THEN ? ELSE dialogue_count END, "
+                     "dialogue_count_source = CASE WHEN ? THEN ? ELSE dialogue_count_source END, "
+                     f"updated_at = {NOW_SQL} WHERE project_id = ? AND id = ?",
+                     (update_script, script, update_dialogue, dialogue, update_dialogue, source, project_id, version_id))
+
+
 def apply_plan(conn, plan, facts, metrics):
+    # Stable plan IDs are matching keys only; persistent identities are UUID v4.
+    plan, metrics = copy.deepcopy(plan), copy.deepcopy(metrics)
+    version_ids, installation_ids = {}, {}
+    for project in plan["projects"]:
+        for version in project["versions"]:
+            if version["selected"] and not version["existing"]:
+                old_id = version["id"]
+                version["id"] = version_ids[old_id] = str(uuid.uuid4())
+        for installation in project["installations"]:
+            if installation["selected"] and not installation["existing"]:
+                old_id = installation["id"]
+                installation["id"] = installation_ids[old_id] = str(uuid.uuid4())
+        for row in project["installations"] + project["captures"]:
+            row["project_version_id"] = version_ids.get(row["project_version_id"], row["project_version_id"])
+    for metric in metrics:
+        metric["installation_id"] = installation_ids.get(metric["installation_id"], metric["installation_id"])
+        metric["project_version_id"] = version_ids.get(metric["project_version_id"], metric["project_version_id"])
+    affected = set()
+    departed_scripts = {}
     for project in plan["projects"]:
         pid = project["project_id"]
         selected = any(row["selected"] for kind in ("versions", "installations", "captures") for row in project[kind])
@@ -616,12 +697,20 @@ def apply_plan(conn, plan, facts, metrics):
         for installation in project["installations"]:
             if not installation["selected"]:
                 continue
+            if installation["project_version_id"]:
+                affected.add((pid, installation["project_version_id"]))
+            old = conn.execute("SELECT project_version_id, detected_script_version FROM project_version_installations WHERE id = ? AND project_id = ?",
+                               (installation["id"], pid)).fetchone()
+            if old and old["project_version_id"]:
+                affected.add((pid, old["project_version_id"]))
+                if old["project_version_id"] != installation["project_version_id"]:
+                    departed_scripts.setdefault((pid, old["project_version_id"]), []).append(old["detected_script_version"])
             values = (installation["project_version_id"], installation["engine_integration_id"])
             if installation["existing"]:
                 # Preserve removed status and stored path spelling; never resurrect an installation.
-                conn.execute(f"UPDATE project_version_installations SET project_version_id = ?, "
+                conn.execute(f"UPDATE project_version_installations SET metrics_inclusion = CASE WHEN project_version_id IS NOT ? THEN 'auto' ELSE metrics_inclusion END, project_version_id = ?, "
                              f"engine_integration_id = COALESCE(?, engine_integration_id), updated_at = {NOW_SQL} "
-                             "WHERE id = ? AND project_id = ?", (*values, installation["id"], pid))
+                             "WHERE id = ? AND project_id = ?", (installation["project_version_id"], *values, installation["id"], pid))
             else:
                 conn.execute("INSERT INTO project_version_installations "
                              "(id, project_id, install_directory, directory_name, project_version_id, engine_integration_id) "
@@ -653,19 +742,9 @@ def apply_plan(conn, plan, facts, metrics):
                      (metric["script_version"], metric["dialogue_count"], metric["dialogue_count"],
                       metric["installation_id"], metric["project_id"]))
         if metric["project_version_id"]:
-            # Static script data only fills blanks. Count provenance has explicit priority.
-            conn.execute(f"UPDATE project_versions SET script_version = CASE "
-                         "WHEN script_version IS NULL OR trim(script_version) = '' THEN COALESCE(?, script_version) "
-                         "ELSE script_version END, dialogue_count = CASE "
-                         "WHEN (dialogue_count_source IS NULL OR dialogue_count_source = 'static_estimate') "
-                         "AND (dialogue_count IS NULL OR dialogue_count_source = 'static_estimate') "
-                         "THEN COALESCE(?, dialogue_count) ELSE dialogue_count END, dialogue_count_source = CASE "
-                         "WHEN ? IS NOT NULL AND (dialogue_count_source IS NULL OR dialogue_count_source = 'static_estimate') "
-                         "AND (dialogue_count IS NULL OR dialogue_count_source = 'static_estimate') "
-                         "THEN 'static_estimate' ELSE dialogue_count_source END, "
-                         f"updated_at = {NOW_SQL} WHERE id = ? AND project_id = ?",
-                         (metric["script_version"], metric["dialogue_count"], metric["dialogue_count"],
-                          metric["project_version_id"], metric["project_id"]))
+            affected.add((metric["project_id"], metric["project_version_id"]))
+    for project_id, version_id in sorted(affected):
+        recompute_version_metrics(conn, project_id, version_id, departed_scripts=departed_scripts.get((project_id, version_id), ()))
 
 
 def summarize(plan, facts, metrics, warnings, apply):
@@ -709,6 +788,53 @@ def backup_database(db_path):
     return destination
 
 
+def repair_version_uuids(conn, apply):
+    candidates, skipped, warnings = [], [], []
+    for row in rows(conn, "SELECT * FROM project_versions ORDER BY project_id, id"):
+        old_id = row["id"]
+        try:
+            parsed = uuid.UUID(old_id)
+            valid = parsed.version == 4 and parsed.variant == uuid.RFC_4122 and str(parsed) == old_id
+        except (ValueError, AttributeError):
+            valid = False
+        if valid:
+            continue
+        synced = conn.execute("SELECT 1 FROM version_external_syncs WHERE project_version_id = ? "
+                              "AND (sv_revision > 0 OR last_pushed_revision IS NOT NULL) LIMIT 1", (old_id,)).fetchone()
+        if synced:
+            skipped.append(old_id)
+            warnings.append(f"Skipped version {old_id}: external revision already allocated or pushed; identity preserved")
+        else:
+            candidates.append({"old_id": old_id, "new_id": str(uuid.uuid4()), "project_id": row["project_id"]})
+    print("APPLY — UUID repair" if apply else "DRY RUN — UUID repair; database is read-only")
+    print(f"{'Old version ID':36}  {'New UUID v4':36}")
+    for candidate in candidates:
+        print(f"{candidate['old_id']:36}  {candidate['new_id']:36}")
+    for old_id in skipped:
+        print(f"{old_id:36}  SKIPPED (external sync identity)")
+    if apply:
+        for candidate in candidates:
+            old_id, new_id = candidate["old_id"], candidate["new_id"]
+            original = dict(conn.execute("SELECT * FROM project_versions WHERE id = ?", (old_id,)).fetchone())
+            active = original["is_active"]
+            original.update(id=new_id, is_active=0)
+            columns = list(original)
+            # Column names come only from the database schema, never from a plan.
+            quoted_columns = ', '.join('"' + col.replace('"', '""') + '"' for col in columns)
+            conn.execute(f"INSERT INTO project_versions ({quoted_columns}) VALUES ({', '.join('?' for _ in columns)})",
+                         tuple(original[col] for col in columns))
+            for table in ("project_version_installations", "capture_items", "capture_sessions", "project_notes",
+                          "play_sessions", "version_external_syncs"):
+                conn.execute(f"UPDATE {table} SET project_version_id = ? WHERE project_version_id = ?", (new_id, old_id))
+            conn.execute("DELETE FROM project_versions WHERE id = ?", (old_id,))
+            if active:
+                conn.execute("UPDATE project_versions SET is_active = 1 WHERE id = ?", (new_id,))
+        if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise ValueError("UUID repair aborted: foreign key violations detected")
+    return {"candidates": candidates, "repaired": len(candidates) if apply else 0,
+            "skipped_synced": skipped, "warnings": warnings}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, help="Scene Vault database (Windows default: APPDATA app directory)")
@@ -720,7 +846,11 @@ def main():
     parser.add_argument("--skip-archive-facts", action="store_true")
     parser.add_argument("--skip-rpy-scan", action="store_true")
     parser.add_argument("--no-backup", action="store_true", help="Explicitly disable the automatic --apply SQLite backup")
+    parser.add_argument("--repair-v5-uuids", action="store_true",
+                        help="Repair noncanonical/non-v4 version IDs that have never been pushed")
     args = parser.parse_args()
+    if args.repair_v5_uuids and (args.plan or args.export_plan):
+        parser.error("--repair-v5-uuids cannot be combined with --plan or --export-plan")
     if args.db is None:
         if os.name != "nt" or not os.environ.get("APPDATA"):
             parser.error("--db is required outside Windows or when APPDATA is unavailable")
@@ -740,6 +870,19 @@ def main():
             connection.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
         except sqlite3.OperationalError as error:
             raise ValueError("Cannot acquire the database write lock. Close Scene Vault and other database writers first.") from error
+        if args.repair_v5_uuids:
+            if args.apply and not args.no_backup:
+                backup_path = backup_database(db_path)
+            summary = repair_version_uuids(connection, args.apply)
+            if args.apply:
+                if args.no_backup:
+                    summary["warnings"].append("Automatic backup explicitly disabled by --no-backup")
+                connection.commit()
+            else:
+                connection.rollback()
+            summary["backup_path"] = str(backup_path) if backup_path else None
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return
         plan = build_plan(connection)
         if args.plan:
             load_review(plan, args.plan)
@@ -758,6 +901,8 @@ def main():
             else:
                 warnings.append("Automatic backup explicitly disabled by --no-backup")
             apply_plan(connection, plan, facts, metrics)
+            if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise ValueError("Backfill aborted: foreign key violations detected")
             connection.commit()
             print("Applied successfully.")
         else:

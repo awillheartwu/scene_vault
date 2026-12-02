@@ -34,19 +34,27 @@ function resolveProjectId(): string {
   return localStorage.getItem("scene-vault.capture.project") || "";
 }
 
-async function loadContext(preserveSelectedVersion = false) {
-  if (!isActive()) return;
+async function loadContext(preserveSelectedVersion = false): Promise<boolean> {
+  if (!isActive()) return false;
   const nextProjectId = resolveProjectId();
   if (!nextProjectId) {
+    if (projectId.value && panelRef.value?.dirty) {
+      const canLeave = await panelRef.value.confirmLeaveScope();
+      if (!canLeave) return false;
+    }
     projectId.value = "";
     projectName.value = "";
     versions.value = [];
     selectedVersionId.value = null;
     errorMessage.value = "还没有选择项目，请先在主窗口的捕获页选择一个项目。";
-    return;
+    return true;
   }
 
   const projectChanged = nextProjectId !== projectId.value;
+  if (projectChanged && projectId.value && panelRef.value?.dirty) {
+    const canLeave = await panelRef.value.confirmLeaveScope();
+    if (!canLeave) return false;
+  }
   errorMessage.value = "";
   try {
     const [projects, appSettings, overview] = await Promise.all([
@@ -54,34 +62,50 @@ async function loadContext(preserveSelectedVersion = false) {
       captureApi.getAppSettings().catch(() => null),
       versionApi.getOverview(nextProjectId).catch(() => null),
     ]);
-    if (!isActive()) return;
+    if (!isActive()) return false;
     const found = projects.find((project) => project.id === nextProjectId);
     if (!found) {
+      if (projectId.value && panelRef.value?.dirty) {
+        const canLeave = await panelRef.value.confirmLeaveScope();
+        if (!canLeave) return false;
+      }
       projectId.value = "";
       projectName.value = "";
       versions.value = [];
       selectedVersionId.value = null;
       errorMessage.value = "项目不存在或已被删除，请在主窗口的捕获页重新选择项目。";
-      return;
+      return true;
     }
 
     if (appSettings) autoSaveNotes.value = appSettings.autoSaveNotes;
-    projectName.value = found.name;
     const nextVersions = overview?.versions.map((entry) => entry.version) ?? [];
-    versions.value = nextVersions;
-
+    let nextSelectedVersionId = selectedVersionId.value;
     if (projectChanged || !preserveSelectedVersion) {
-      selectedVersionId.value = overview?.activeVersionId ?? null;
+      nextSelectedVersionId = overview?.activeVersionId ?? null;
     } else if (
       selectedVersionId.value &&
       !nextVersions.some((v) => v.id === selectedVersionId.value)
     ) {
-      selectedVersionId.value = overview?.activeVersionId ?? null;
+      nextSelectedVersionId = overview?.activeVersionId ?? null;
     }
 
+    if (
+      !projectChanged &&
+      nextSelectedVersionId !== selectedVersionId.value &&
+      panelRef.value?.dirty
+    ) {
+      const canLeave = await panelRef.value.confirmLeaveScope();
+      if (!canLeave) return false;
+    }
+
+    projectName.value = found.name;
+    versions.value = nextVersions;
+    selectedVersionId.value = nextSelectedVersionId;
     projectId.value = nextProjectId;
+    return true;
   } catch (error) {
     if (isActive()) errorMessage.value = describeError(error);
+    return false;
   }
 }
 
@@ -115,8 +139,13 @@ onMounted(async () => {
   window.addEventListener("blur", onWindowBlur);
   try {
     await listen("note:refresh", async () => {
-      await loadContext(true);
-      await panelRef.value?.reload();
+      const updated = await loadContext(true);
+      if (!updated) return;
+      if (panelRef.value?.dirty) {
+        await panelRef.value.refreshFromDisk();
+      } else {
+        await panelRef.value?.reload();
+      }
     });
   } catch {
     // Browser previews do not expose the Tauri event bridge.

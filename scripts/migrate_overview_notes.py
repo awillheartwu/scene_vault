@@ -123,11 +123,7 @@ def migrate(directory, apply, keep_old):
                         errno.EACCES, errno.EXDEV, errno.EINVAL, errno.ENOSYS,
                     }:
                         raise
-                    if checked_stat(target) is not None:
-                        return compare_existing(source, target, source_hash, apply, keep_old)
-                    # Re-check before the requested fallback on filesystems without links.
-                    # POSIX replace cannot exclude a concurrent creator after this check.
-                    os.replace(temporary, target)
+                    raise OSError("目标文件系统不支持原子无覆盖迁移，已保留原文件") from error
                 else:
                     temporary_metadata = checked_stat(temporary)
                     target_metadata = checked_stat(target)

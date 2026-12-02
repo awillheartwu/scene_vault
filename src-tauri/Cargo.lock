@@ -3847,6 +3847,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.19",
  "tokio",
+ "url",
  "uuid",
  "windows",
  "windows-core 0.61.2",

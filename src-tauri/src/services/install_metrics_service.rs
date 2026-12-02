@@ -55,6 +55,23 @@ pub(crate) async fn recompute_version_metrics(
     version_id: &str,
     allow_override_manual: bool,
 ) -> Result<(), AppError> {
+    recompute_version_metrics_with_departed_script(
+        connection,
+        project_id,
+        version_id,
+        allow_override_manual,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn recompute_version_metrics_with_departed_script(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+    version_id: &str,
+    allow_override_manual: bool,
+    departed_script: Option<&str>,
+) -> Result<(), AppError> {
     let version: Option<ProjectVersion> =
         sqlx::query_as("SELECT * FROM project_versions WHERE project_id = ? AND id = ?")
             .bind(project_id)
@@ -64,9 +81,17 @@ pub(crate) async fn recompute_version_metrics(
     let Some(version) = version else {
         return Ok(());
     };
-    let installations: Vec<ProjectVersionInstallation> = sqlx::query_as(
-        "SELECT * FROM project_version_installations WHERE project_id = ? AND project_version_id = ? AND status = 'present' ORDER BY created_at ASC, id ASC",
+    let all_installations: Vec<ProjectVersionInstallation> = sqlx::query_as(
+        "SELECT * FROM project_version_installations WHERE project_id = ? AND project_version_id = ? ORDER BY created_at ASC, id ASC",
     ).bind(project_id).bind(version_id).fetch_all(&mut *connection).await?;
+    let installations: Vec<_> = all_installations
+        .iter()
+        .filter(|row| row.status == "present")
+        .collect();
+    if installations.is_empty() {
+        return Ok(());
+    }
+    let manually_locked = version.dialogue_count_source.as_deref() == Some("manual");
     let mut participants: Vec<_> = installations
         .iter()
         .filter(|row| row.metrics_inclusion == "included")
@@ -88,21 +113,55 @@ pub(crate) async fn recompute_version_metrics(
                     row.detected_dialogue_source.as_deref() == Some("bridge"),
                     row.metrics_detected_at.as_deref(),
                     row.updated_at.as_str(),
+                    row.id.as_str(),
                 )
             });
         if let Some(best) = best {
             participants.push(best);
         }
     }
+    let current_script = version
+        .script_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut known_installation_scripts: Vec<&str> = all_installations
+        .iter()
+        .filter_map(|row| {
+            row.detected_script_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    if let Some(departed) = departed_script.map(str::trim).filter(|s| !s.is_empty()) {
+        known_installation_scripts.push(departed);
+    }
+    let derived_script = current_script.is_some_and(|script| {
+        let parts: Vec<&str> = script
+            .split(" + ")
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        !parts.is_empty()
+            && parts
+                .iter()
+                .all(|part| known_installation_scripts.contains(part))
+    });
+    let clear_stale_script = derived_script;
     if participants.is_empty() {
-        // Keep historical/manual values when nothing present participates.
+        let clear_dialogue = !manually_locked || allow_override_manual;
+        if clear_dialogue || clear_stale_script {
+            sqlx::query("UPDATE project_versions SET dialogue_count = CASE WHEN ? THEN NULL ELSE dialogue_count END, dialogue_count_source = CASE WHEN ? THEN NULL ELSE dialogue_count_source END, script_version = CASE WHEN ? THEN NULL ELSE script_version END, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ?")
+                .bind(clear_dialogue).bind(clear_dialogue).bind(clear_stale_script).bind(project_id).bind(version_id).execute(&mut *connection).await?;
+        }
         return Ok(());
     }
     let multiple = participants.len() >= 2;
     let (agg_script, agg_dialogue, agg_source) = if !multiple {
         let row = participants[0];
         (
-            row.detected_script_version.clone(),
+            nonempty(row.detected_script_version.clone()),
             row.detected_dialogue_count,
             row.detected_dialogue_source.clone(),
         )
@@ -111,7 +170,7 @@ pub(crate) async fn recompute_version_metrics(
             .iter()
             .filter(|row| row.detected_dialogue_count.is_some())
             .collect();
-        let (dialogue, source) = if counted.is_empty() {
+        let (dialogue, source) = if counted.len() != participants.len() {
             (None, None)
         } else {
             let count = counted
@@ -157,15 +216,10 @@ pub(crate) async fn recompute_version_metrics(
                 .as_deref()
                 .is_none_or(|s| s.trim().is_empty())
             || from_bridge
-            || (multiple && agg_script != version.script_version));
-    let manually_locked = version.dialogue_count_source.as_deref() == Some("manual");
-    let update_dialogue = agg_dialogue.is_some()
-        && (allow_override_manual
-            || (!manually_locked
-                && (multiple
-                    || from_bridge
-                    || version.dialogue_count.is_none()
-                    || version.dialogue_count_source.as_deref() == Some("static_estimate"))));
+            || multiple
+            || !manually_locked)
+        || (agg_script.is_none() && clear_stale_script);
+    let update_dialogue = allow_override_manual || !manually_locked;
     if !update_script && !update_dialogue {
         return Ok(());
     }
@@ -174,6 +228,26 @@ pub(crate) async fn recompute_version_metrics(
         .bind(update_dialogue).bind(agg_dialogue)
         .bind(update_dialogue).bind(agg_source)
         .bind(project_id).bind(version_id).execute(connection).await?;
+    Ok(())
+}
+
+pub(crate) async fn repair_incomplete_version_metrics_if_needed(
+    pool: &SqlitePool,
+    project_id: &str,
+    version_id: Option<&str>,
+) -> Result<(), AppError> {
+    let stale: Vec<String> = sqlx::query_scalar(
+        "SELECT v.id FROM project_versions v WHERE v.project_id = ? AND (? IS NULL OR v.id = ?) AND v.dialogue_count IS NOT NULL AND (v.dialogue_count_source IS NULL OR v.dialogue_count_source != 'manual') AND (SELECT COUNT(*) FROM project_version_installations i WHERE i.project_id = v.project_id AND i.project_version_id = v.id AND i.status = 'present' AND i.metrics_inclusion = 'included') >= 2 AND EXISTS(SELECT 1 FROM project_version_installations i WHERE i.project_id = v.project_id AND i.project_version_id = v.id AND i.status = 'present' AND i.metrics_inclusion = 'included' AND i.detected_dialogue_count IS NULL)",
+    ).bind(project_id).bind(version_id).bind(version_id).fetch_all(pool).await?;
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    for id in stale {
+        // Recompute from current rows under the lock; never apply a stale aggregate.
+        recompute_version_metrics(&mut tx, project_id, &id, false).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

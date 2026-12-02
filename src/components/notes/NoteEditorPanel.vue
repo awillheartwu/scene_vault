@@ -222,8 +222,8 @@ async function save(): Promise<boolean> {
 
   saving.value = true;
   errorMessage.value = "";
-  const targetProjectId = props.projectId;
-  const targetVersionId = activeVersionId.value;
+  const targetProjectId = note.value.projectId;
+  const targetVersionId = note.value.projectVersionId;
   const expectedRevision = note.value.contentRevision;
   const pendingDraft = draft.value;
 
@@ -232,11 +232,18 @@ async function save(): Promise<boolean> {
       projectVersionId: targetVersionId,
       expectedRevision,
     });
-    if (!isActive() || !noteMatchesScope(updated)) return true;
+    if (!isActive()) return true;
     const stillMatches = draft.value === pendingDraft;
-    setNote(updated, stillMatches);
+    if (note.value?.projectId === updated.projectId && note.value?.projectVersionId === updated.projectVersionId) {
+      setNote(updated, stillMatches);
+    }
     if (updated.status === "conflict") {
       toast.error("检测到外部编辑器同时修改，已备份外部版本，请在提示条中处理冲突");
+    }
+    if (stillMatches && props.projectId && updated.projectId !== props.projectId) {
+      activeVersionId.value = props.projectVersionId ?? null;
+      void loadVersionsIfNeeded();
+      void loadNote();
     }
     return true;
   } catch (error) {
@@ -246,7 +253,11 @@ async function save(): Promise<boolean> {
       // Pull latest metadata without overwriting the user's unsaved draft.
       try {
         const latest = await captureApi.refreshProjectNote(targetProjectId, targetVersionId);
-        if (isActive() && noteMatchesScope(latest)) {
+        if (
+          isActive() &&
+          note.value?.projectId === latest.projectId &&
+          note.value?.projectVersionId === latest.projectVersionId
+        ) {
           setNote(latest, false);
           externalUpdateNotice.value = latest.content !== draft.value;
         }
@@ -358,22 +369,30 @@ async function resolveConflict(strategy: NoteConflictStrategy) {
   }
 }
 
+async function confirmLeaveScope(): Promise<boolean> {
+  if (!dirty.value) return true;
+  if (autoSaveNotes.value) {
+    const ok = await save();
+    if (!ok) {
+      toast.error("当前随记尚未保存成功，请先处理冲突或保存后再切换");
+      return false;
+    }
+    return true;
+  }
+  const confirmed = window.confirm(
+    "当前随记有未保存改动，切换后会丢失未保存草稿。确定切换吗？",
+  );
+  if (confirmed) {
+    draft.value = note.value?.content ?? "";
+    externalUpdateNotice.value = false;
+  }
+  return confirmed;
+}
+
 async function switchScope(nextVersionId: string | null) {
   if (nextVersionId === activeVersionId.value) return;
-  if (dirty.value) {
-    if (autoSaveNotes.value) {
-      const ok = await save();
-      if (!ok) {
-        toast.error("当前随记尚未保存成功，请先处理后再切换");
-        return;
-      }
-    } else {
-      const confirmed = window.confirm(
-        "当前随记有未保存改动，切换后会丢失未保存草稿。确定切换吗？",
-      );
-      if (!confirmed) return;
-    }
-  }
+  const canLeave = await confirmLeaveScope();
+  if (!canLeave) return;
   activeVersionId.value = nextVersionId;
   emit("update:projectVersionId", nextVersionId);
   await loadNote();
@@ -455,7 +474,26 @@ function onWindowFocus() {
 
 watch(
   () => props.projectId,
-  (nextProjectId, previousProjectId) => {
+  async (nextProjectId, previousProjectId) => {
+    if (previousProjectId && nextProjectId !== previousProjectId && dirty.value && note.value) {
+      if (autoSaveNotes.value) {
+        try {
+          await captureApi.updateProjectNote(previousProjectId, draft.value, {
+            projectVersionId: activeVersionId.value,
+            expectedRevision: note.value.contentRevision,
+          });
+        } catch (error) {
+          errorMessage.value = `切换项目前自动保存原随记失败：${describeError(error)}；已保留原草稿内容`;
+          toast.error("切换项目前自动保存原随记失败，已保留原草稿以避免丢失");
+          return;
+        }
+      } else {
+        const confirmed = window.confirm(
+          "当前随记有未保存改动，切换项目后会丢失未保存草稿。确定切换吗？",
+        );
+        if (!confirmed) return;
+      }
+    }
     // When switching to a different project, clear any version ID that may still
     // belong to the previous project until the parent emits the new project's version.
     activeVersionId.value =
@@ -463,38 +501,35 @@ watch(
         ? null
         : (props.projectVersionId ?? null);
     void loadVersionsIfNeeded();
-    void loadNote();
+    await loadNote();
   },
   { immediate: true },
 );
 
 watch(
   () => props.projectVersionId,
-  (next) => {
+  async (next) => {
     const normalized = next ?? null;
     if (normalized === activeVersionId.value) return;
     // External prop change (e.g. clicking another version on Versions.vue).
-    if (dirty.value && autoSaveNotes.value && note.value) {
-      const prevProject = props.projectId;
-      const prevVersion = activeVersionId.value;
-      const prevDraft = draft.value;
-      const prevRevision = note.value.contentRevision;
-      void captureApi
-        .updateProjectNote(prevProject, prevDraft, {
-          projectVersionId: prevVersion,
-          expectedRevision: prevRevision,
-        })
-        .catch(() => undefined);
+    // Route through the same dirty-draft guard so unsaved edits or save errors are never lost.
+    const canLeave = await confirmLeaveScope();
+    if (!canLeave) {
+      emit("update:projectVersionId", activeVersionId.value);
+      return;
     }
-    activeVersionId.value = normalized;
+    // Re-check latest prop value after async save/confirm.
+    const latest = props.projectVersionId ?? null;
+    if (latest === activeVersionId.value) return;
+    activeVersionId.value = latest;
     if (
-      normalized &&
+      latest &&
       props.versions === undefined &&
-      !internalVersions.value.some((v) => v.id === normalized)
+      !internalVersions.value.some((v) => v.id === latest)
     ) {
       void loadVersionsIfNeeded();
     }
-    void loadNote();
+    await loadNote();
   },
 );
 
@@ -529,6 +564,7 @@ onBeforeUnmount(() => {
 });
 
 defineExpose({
+  confirmLeaveScope,
   saveIfDirty: async () => {
     if (dirty.value && note.value) {
       await save();

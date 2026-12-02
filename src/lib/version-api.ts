@@ -56,6 +56,10 @@ export interface ProjectVersionSummary {
   installationCount: number;
   presentInstallationCount: number;
   includedMetricsInstallationCount: number;
+  includedMetricsMeasuredCount: number;
+  hasNoteContent: boolean;
+  hasUnsyncedNote: boolean;
+  noteRemotePath: string | null;
   playSessionCount: number;
   totalRawPlaySeconds: number;
   totalIdleDeductionSeconds: number;
@@ -241,9 +245,13 @@ export const versionApi = {
       input: { projectId, versionId },
     }),
 
-  deleteVersion: (projectId: string, versionId: string) =>
+  deleteVersion: (
+    projectId: string,
+    versionId: string,
+    confirmDiscardUnsyncedNote = false,
+  ) =>
     invoke<void>("delete_project_version", {
-      input: { projectId, versionId },
+      input: { projectId, versionId, confirmDiscardUnsyncedNote },
     }),
 
   bindInstallation: (input: BindVersionInstallationInput) =>

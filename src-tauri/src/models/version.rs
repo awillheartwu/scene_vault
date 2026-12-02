@@ -22,6 +22,10 @@ pub struct ProjectVersion {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectVersionSummary {
+    pub has_note_content: bool,
+    pub has_unsynced_note: bool,
+    pub note_remote_path: Option<String>,
+    pub included_metrics_measured_count: i64,
     pub version: ProjectVersion,
     pub total_capture_count: i64,
     pub archived_capture_count: i64,
@@ -193,6 +197,8 @@ pub struct SetActiveProjectVersionInput {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteProjectVersionInput {
+    #[serde(default)]
+    pub confirm_discard_unsynced_note: bool,
     pub project_id: String,
     pub version_id: String,
 }

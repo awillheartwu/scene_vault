@@ -80,8 +80,29 @@ const removalDialogOpen = ref(false);
 const removalTarget = ref<ProjectVersionInstallationView | null>(null);
 const scanningInstallationId = ref<string | null>(null);
 const unassignedTargetVersionId = ref("");
+const noteEditorRef = ref<InstanceType<typeof NoteEditorPanel> | null>(null);
+const intentionalUnassignedSelection = ref(false);
 
 let loadRequest = 0;
+
+async function selectVersion(nextVersionId: string | null) {
+  if (nextVersionId === selectedVersionId.value) {
+    if (nextVersionId === null) intentionalUnassignedSelection.value = true;
+    return;
+  }
+  const canLeave = await noteEditorRef.value?.confirmLeaveScope();
+  if (canLeave === false) return;
+  intentionalUnassignedSelection.value = nextVersionId === null;
+  selectedVersionId.value = nextVersionId;
+}
+
+async function onSelectProject(nextProjectId: string) {
+  if (nextProjectId === projectId.value) return;
+  const canLeave = await noteEditorRef.value?.confirmLeaveScope();
+  if (canLeave === false) return;
+  intentionalUnassignedSelection.value = false;
+  projectId.value = nextProjectId;
+}
 
 const selectedSummary = computed<ProjectVersionSummary | null>(() => {
   if (!overview.value) return null;
@@ -222,9 +243,15 @@ function captureSourceState(installDirectory: string): "enabled" | "paused" | "n
 async function detectAndInstallBridgeIfRenpy(
   project: string,
   directory: string,
-): Promise<{ installed: boolean; warning: string | null }> {
+): Promise<{ installed: boolean; warning: string | null; error: string | null }> {
+  let detection;
   try {
-    const detection = await engineApi.detectEngine(directory);
+    detection = await engineApi.detectEngine(directory);
+  } catch {
+    // Non-Ren'Py directory or inaccessible game subfolder: silently skip bridge install.
+    return { installed: false, warning: null, error: null };
+  }
+  try {
     const existing = await engineApi.getProjectIntegration(project).catch(() => []);
     const alreadyInstalled = existing.some(
       (view) =>
@@ -232,14 +259,13 @@ async function detectAndInstallBridgeIfRenpy(
         normalizeDirPath(detection.gameDirectory),
     );
     if (alreadyInstalled) {
-      return { installed: false, warning: null };
+      return { installed: false, warning: null, error: null };
     }
     const view = await engineApi.installBridge(project, detection.engineRoot);
     void refreshEngineBadges();
-    return { installed: true, warning: view.warning ?? null };
-  } catch {
-    // Non-Ren'Py directory or inaccessible game subfolder: silently skip bridge install.
-    return { installed: false, warning: null };
+    return { installed: true, warning: view.warning ?? null, error: null };
+  } catch (error) {
+    return { installed: false, warning: null, error: describeError(error) };
   }
 }
 
@@ -250,12 +276,15 @@ async function addInstallationToCaptureSources(entry: ProjectVersionInstallation
   try {
     await captureApi.addSourceDirectory(current, entry.installation.installDirectory);
     const bridge = entry.installation.engineIntegrationId
-      ? { installed: false, warning: null }
+      ? { installed: false, warning: null, error: null }
       : await detectAndInstallBridgeIfRenpy(current, entry.installation.installDirectory);
     if (bridge.installed) {
       toast.success(
         `已将「${entry.installation.directoryName}」加入截图来源并自动安装 Ren'Py 插件（启动游戏时可直接选择）`,
       );
+    } else if (bridge.error) {
+      toast.success(`已将「${entry.installation.directoryName}」加入捕获页截图来源，下次开始会话生效`);
+      toast.error(`检测到 Ren'Py 目录，但自动安装 Bridge 插件失败：${bridge.error}`);
     } else {
       toast.success(`已将「${entry.installation.directoryName}」加入捕获页截图来源，下次开始会话生效`);
     }
@@ -268,7 +297,7 @@ async function addInstallationToCaptureSources(entry: ProjectVersionInstallation
   }
 }
 
-async function loadOverview() {
+async function refreshOverview(preserveNullSelection = false) {
   const request = ++loadRequest;
   if (!projectId.value) {
     overview.value = null;
@@ -300,12 +329,22 @@ async function loadOverview() {
     ) {
       return;
     }
+    if (
+      selectedVersionId.value === null &&
+      (preserveNullSelection || intentionalUnassignedSelection.value)
+    ) {
+      return;
+    }
     selectedVersionId.value = next.activeVersionId ?? next.versions[0]?.version.id ?? null;
   } catch (error) {
     if (request === loadRequest) errorMessage.value = describeError(error);
   } finally {
     if (request === loadRequest) loading.value = false;
   }
+}
+
+async function loadOverview() {
+  await refreshOverview(false);
 }
 
 function openCreateDialog() {
@@ -361,8 +400,8 @@ async function onVersionSaved(version: ProjectVersion) {
         : `已创建版本「${version.versionLabel}」`,
     );
   }
-  selectedVersionId.value = version.id;
-  await loadOverview();
+  await refreshOverview(true);
+  await selectVersion(version.id);
 }
 
 async function setActive(versionId: string | null) {
@@ -400,13 +439,60 @@ async function toggleArchiveStatus(version: ProjectVersion) {
 
 async function deleteVersion(summary: ProjectVersionSummary) {
   if (!projectId.value) return;
+  const editingThisVersion =
+    selectedVersionId.value === summary.version.id && Boolean(noteEditorRef.value?.dirty);
+  const noteLines: string[] = [];
+  if (summary.hasUnsyncedNote || editingThisVersion) {
+    noteLines.push(
+      "⚠️ 警告：该版本包含尚未同步到磁盘的随记内容（或未保存草稿），删除版本会连同数据库中的版本随记永久删除且无法恢复！建议先同步或复制备份后再删除。",
+    );
+  } else if (summary.hasNoteContent) {
+    noteLines.push(
+      summary.noteRemotePath
+        ? `该版本附带随记记录将被移除，已同步到磁盘的 Markdown 文件会原样保留。`
+        : `该版本附带的数据库随记记录将被永久删除。`,
+    );
+  }
+  const details = [
+    `该版本下的 ${summary.totalCaptureCount} 张截图不会被删除，但会转为「未归属版本」。`,
+    ...noteLines,
+  ].join("\n\n");
   const confirmed = window.confirm(
-    `确定删除版本「${summary.version.versionLabel}」吗？\n\n该版本下的 ${summary.totalCaptureCount} 张截图不会被删除，但会转为「未归属版本」。`,
+    `确定删除版本「${summary.version.versionLabel}」吗？\n\n${details}`,
   );
   if (!confirmed) return;
+  let confirmDiscardUnsyncedNote = false;
+  if (summary.hasUnsyncedNote || editingThisVersion) {
+    const secondConfirmed = window.confirm(
+      `再次确认：版本「${summary.version.versionLabel}」存在未同步的版本随记，确定永久放弃这些随记并删除版本吗？`,
+    );
+    if (!secondConfirmed) return;
+    confirmDiscardUnsyncedNote = true;
+  }
   busy.value = true;
   try {
-    await versionApi.deleteVersion(projectId.value, summary.version.id);
+    try {
+      await versionApi.deleteVersion(
+        projectId.value,
+        summary.version.id,
+        confirmDiscardUnsyncedNote,
+      );
+    } catch (firstError) {
+      const msg = describeError(firstError);
+      if (
+        !confirmDiscardUnsyncedNote &&
+        summary.hasNoteContent &&
+        msg.includes("无法确认磁盘上的 Markdown 文件仍存在")
+      ) {
+        const confirmMissing = window.confirm(
+          `${msg}\n\n确定放弃该版本的随记并永久删除版本「${summary.version.versionLabel}」吗？`,
+        );
+        if (!confirmMissing) return;
+        await versionApi.deleteVersion(projectId.value, summary.version.id, true);
+      } else {
+        throw firstError;
+      }
+    }
     toast.success(`已删除版本「${summary.version.versionLabel}」`);
     if (selectedVersionId.value === summary.version.id) {
       selectedVersionId.value = null;
@@ -459,6 +545,9 @@ async function pickAndBindDirectory(versionId: string | null) {
     const bridge = await detectAndInstallBridgeIfRenpy(current, dir);
     if (bridge.installed) {
       toast.success("已绑定本机安装目录、同步加入截图来源，并自动安装 Ren'Py 插件");
+    } else if (bridge.error) {
+      toast.success("已登记并绑定本机安装目录，并同步加入捕获页截图来源");
+      toast.error(`检测到 Ren'Py 目录，但自动安装 Bridge 插件失败：${bridge.error}`);
     } else {
       toast.success("已登记并绑定本机安装目录，并同步加入捕获页截图来源");
     }
@@ -635,10 +724,11 @@ onMounted(() => void initialize());
         <div class="versions-project">
           <span>项目</span>
           <ProjectSelect
-            v-model="projectId"
+            :model-value="projectId"
             :projects="projects"
             :engine-versions="engineVersions"
             label="当前项目"
+            @update:model-value="onSelectProject"
             @open="refreshEngineBadges"
           />
         </div>
@@ -709,7 +799,7 @@ onMounted(() => void initialize());
             type="button"
             class="version-card unassigned-card"
             :class="{ selected: selectedVersionId === null }"
-            @click="selectedVersionId = null"
+            @click="selectVersion(null)"
           >
             <div class="version-card-top">
               <strong>未归属版本 / 项目安装总览</strong>
@@ -731,7 +821,7 @@ onMounted(() => void initialize());
             type="button"
             class="version-card"
             :class="{ selected: selectedVersionId === entry.version.id }"
-            @click="selectedVersionId = entry.version.id"
+            @click="selectVersion(entry.version.id)"
           >
             <div class="version-card-top">
               <strong class="version-name">{{ entry.version.versionLabel }}</strong>
@@ -1159,8 +1249,12 @@ onMounted(() => void initialize());
                   <small>
                     对话块：{{
                       selectedSummary.version.dialogueCount !== null
-                        ? `${selectedSummary.version.dialogueCount.toLocaleString()}（${dialogueSourceLabel(selectedSummary.version.dialogueCountSource)}${selectedSummary.includedMetricsInstallationCount >= 2 ? ` · ${selectedSummary.includedMetricsInstallationCount} 份合计` : ""}）`
-                        : "未采集"
+                        ? `${selectedSummary.version.dialogueCount.toLocaleString()}（${dialogueSourceLabel(selectedSummary.version.dialogueCountSource)}${selectedSummary.includedMetricsInstallationCount >= 2 && selectedSummary.version.dialogueCountSource !== "manual" ? ` · ${selectedSummary.includedMetricsInstallationCount} 份合计` : ""}）`
+                        : selectedSummary.includedMetricsInstallationCount >= 2 &&
+                            selectedSummary.includedMetricsMeasuredCount <
+                              selectedSummary.includedMetricsInstallationCount
+                          ? `待采集完整（已采 ${selectedSummary.includedMetricsMeasuredCount} / ${selectedSummary.includedMetricsInstallationCount} 份纳入目录，暂不合计）`
+                          : "未采集"
                     }}
                   </small>
                 </div>
@@ -1200,6 +1294,7 @@ onMounted(() => void initialize());
                 </div>
               </div>
               <NoteEditorPanel
+                ref="noteEditorRef"
                 :project-id="projectId"
                 :project-version-id="selectedSummary.version.id"
                 :versions="versionList"
@@ -1463,6 +1558,7 @@ onMounted(() => void initialize());
                 </div>
               </div>
               <NoteEditorPanel
+                ref="noteEditorRef"
                 :project-id="projectId"
                 :project-version-id="null"
                 :versions="versionList"

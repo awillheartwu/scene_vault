@@ -112,13 +112,8 @@ mod platform {
 mod platform {
     use super::*;
     use sha2::{Digest, Sha256};
-    #[cfg(unix)]
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::{
         collections::HashMap,
-        fs,
-        io::Write,
-        path::PathBuf,
         sync::{Mutex, OnceLock},
     };
     use tauri::Manager;
@@ -129,79 +124,59 @@ mod platform {
     }
 
     fn failure() -> AppError {
-        AppError::Validation("本地凭据存储操作失败，请检查应用数据目录权限".into())
-    }
-
-    fn path(app: &AppHandle, key: &str) -> Result<PathBuf, AppError> {
-        let directory = app.path().app_data_dir()?.join("credentials");
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(&directory).map_err(|_| failure())?;
-        if fs::symlink_metadata(&directory)
-            .map_err(|_| failure())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(failure());
-        }
-        #[cfg(unix)]
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-            .map_err(|_| failure())?;
-        Ok(directory.join(format!("{:x}.secret", Sha256::digest(key.as_bytes()))))
+        AppError::Validation("本地凭据存储操作失败".into())
     }
 
     pub fn set(app: Option<&AppHandle>, key: &str, secret: &str) -> Result<(), AppError> {
-        let Some(app) = app else {
-            memory()
-                .lock()
-                .map_err(|_| failure())?
-                .insert(key.into(), secret.into());
-            return Ok(());
-        };
-        let destination = path(app, key)?;
-        let temporary = destination.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            let mut file = options.open(&temporary).map_err(|_| failure())?;
-            file.write_all(secret.as_bytes()).map_err(|_| failure())?;
-            file.sync_all().map_err(|_| failure())?;
-            fs::rename(&temporary, &destination).map_err(|_| failure())?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
+        if app.is_some() {
+            return Err(AppError::Validation(
+                "当前平台尚未接入系统凭据管理器，暂不支持持久化保存访问令牌".into(),
+            ));
         }
-        result
+        memory()
+            .lock()
+            .map_err(|_| failure())?
+            .insert(key.into(), secret.into());
+        Ok(())
     }
 
-    pub fn get(app: Option<&AppHandle>, key: &str) -> Result<Option<String>, AppError> {
-        let Some(app) = app else {
-            return Ok(memory().lock().map_err(|_| failure())?.get(key).cloned());
-        };
-        let source = path(app, key)?;
-        match fs::symlink_metadata(&source) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(failure()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    fn cleanup_legacy_file(app: &AppHandle, key: &str) -> Result<(), AppError> {
+        let directory = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| failure())?
+            .join("credentials");
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(failure())
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => return Err(failure()),
         }
-        fs::read_to_string(source).map(Some).map_err(|_| failure())
-    }
-
-    pub fn delete(app: Option<&AppHandle>, key: &str) -> Result<(), AppError> {
-        let Some(app) = app else {
-            memory().lock().map_err(|_| failure())?.remove(key);
-            return Ok(());
-        };
-        match fs::remove_file(path(app, key)?) {
+        match std::fs::remove_file(
+            directory.join(format!("{:x}.secret", Sha256::digest(key.as_bytes()))),
+        ) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(failure()),
         }
+    }
+
+    pub fn get(app: Option<&AppHandle>, key: &str) -> Result<Option<String>, AppError> {
+        if let Some(app) = app {
+            cleanup_legacy_file(app, key)?;
+            return Ok(None);
+        }
+        Ok(memory().lock().map_err(|_| failure())?.get(key).cloned())
+    }
+
+    pub fn delete(app: Option<&AppHandle>, key: &str) -> Result<(), AppError> {
+        if let Some(app) = app {
+            cleanup_legacy_file(app, key)?;
+        } else {
+            memory().lock().map_err(|_| failure())?.remove(key);
+        }
+        Ok(())
     }
 }

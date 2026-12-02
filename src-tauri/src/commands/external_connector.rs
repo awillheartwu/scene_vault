@@ -94,10 +94,11 @@ pub async fn unbind_project_external_work(
 
 #[tauri::command]
 pub async fn preview_external_version_push(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: PushExternalVersionInput,
 ) -> Result<ExternalVersionPushPreview, AppError> {
-    external_connector_service::preview_external_version_push(&state.pool, input).await
+    external_connector_service::preview_external_version_push(&state.pool, Some(&app), input).await
 }
 
 #[tauri::command]

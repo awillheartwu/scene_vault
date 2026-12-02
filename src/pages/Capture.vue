@@ -126,7 +126,15 @@ const engineOnline = computed(
 );
 const projectId = ref("");
 const activeVersionId = ref<string | null>(null);
+const noteEditorRef = ref<InstanceType<typeof NoteEditorPanel> | null>(null);
 const versionBarRefreshKey = ref(0);
+
+async function onSelectProject(nextProjectId: string) {
+  if (nextProjectId === projectId.value) return;
+  const canLeave = await noteEditorRef.value?.confirmLeaveScope();
+  if (canLeave === false) return;
+  projectId.value = nextProjectId;
+}
 const sourceDirs = ref<ProjectSourceDirectory[]>([]);
 const sourceDirectoriesOpen = ref(false);
 const sourceVersionLinkOpen = ref(false);
@@ -997,6 +1005,8 @@ function selectBestItem() {
 async function createProject() {
   const name = newProjectName.value.trim();
   if (!name) return;
+  const canLeave = await noteEditorRef.value?.confirmLeaveScope();
+  if (canLeave === false) return;
   await runBusy(async () => {
     const project = await captureApi.createProject(name);
     projects.value.unshift(project);
@@ -1716,7 +1726,13 @@ onBeforeUnmount(() => {
             <Check v-if="projectId" class="session-stage-check" :size="16" aria-label="已选择项目" />
           </div>
           <div class="project-controls">
-            <ProjectSelect v-model="projectId" :projects="projects" :engine-versions="engineVersions" @open="refreshEngineBadges" />
+            <ProjectSelect
+              :model-value="projectId"
+              :projects="projects"
+              :engine-versions="engineVersions"
+              @update:model-value="onSelectProject"
+              @open="refreshEngineBadges"
+            />
             <button class="icon-button" type="button" aria-label="新建项目" title="新建项目" @click="showProjectForm = !showProjectForm">
               <Plus :size="18" />
             </button>
@@ -2094,6 +2110,7 @@ onBeforeUnmount(() => {
         <div v-if="!isUltraWideLayout" v-show="rightPanelTab === 'note'" class="capture-note-pane">
           <NoteEditorPanel
             v-if="projectId"
+            ref="noteEditorRef"
             :project-id="projectId"
             :project-version-id="activeVersionId"
             compact
@@ -2261,6 +2278,7 @@ onBeforeUnmount(() => {
         </div>
         <NoteEditorPanel
           v-if="projectId"
+          ref="noteEditorRef"
           :project-id="projectId"
           :project-version-id="activeVersionId"
           compact
