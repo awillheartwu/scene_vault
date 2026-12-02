@@ -26,6 +26,14 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: "active-changed", versionId: string | null): void;
+  (
+    event: "overview-loaded",
+    payload: {
+      activeVersionId: string | null;
+      activeVersionLabel: string | null;
+      versionLabels: Record<string, string>;
+    },
+  ): void;
 }>();
 
 const router = useRouter();
@@ -52,11 +60,26 @@ const triggerTitle = computed(() =>
     : "选择或管理游戏版本",
 );
 
+function emitOverview(next: ProjectVersionOverview | null) {
+  const activeId = next?.activeVersionId ?? null;
+  const versionLabels: Record<string, string> = {};
+  for (const entry of next?.versions ?? []) {
+    versionLabels[entry.version.id] = entry.version.versionLabel;
+  }
+  const activeLabel = activeId ? (versionLabels[activeId] ?? null) : null;
+  emit("active-changed", activeId);
+  emit("overview-loaded", {
+    activeVersionId: activeId,
+    activeVersionLabel: activeLabel,
+    versionLabels,
+  });
+}
+
 async function load() {
   const current = ++requestId;
   if (!props.projectId) {
     overview.value = null;
-    emit("active-changed", null);
+    emitOverview(null);
     return;
   }
   loading.value = true;
@@ -64,11 +87,11 @@ async function load() {
     const next = await versionApi.getOverview(props.projectId);
     if (current !== requestId) return;
     overview.value = next;
-    emit("active-changed", next.activeVersionId);
+    emitOverview(next);
   } catch {
     if (current === requestId) {
       overview.value = null;
-      emit("active-changed", null);
+      emitOverview(null);
     }
   } finally {
     if (current === requestId) loading.value = false;
@@ -125,11 +148,13 @@ watch(
   () => props.projectId,
   () => {
     dialogOpen.value = false;
-    emit("active-changed", null);
+    emitOverview(null);
     void load();
   },
   { immediate: true },
 );
+
+defineExpose({ openDialog });
 </script>
 
 <template>

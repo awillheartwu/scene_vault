@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { Camera, CircleAlert, FolderKanban, MoreHorizontal, Pencil, Play, Trash2 } from "@lucide/vue";
+import { Camera, CircleAlert, FolderKanban, Layers, MoreHorizontal, Pencil, Play, Trash2 } from "@lucide/vue";
 import RenpyBadge from "@/components/capture/RenpyBadge.vue";
 import ProjectCoverImage from "@/components/project/ProjectCoverImage.vue";
 import {
@@ -90,6 +90,14 @@ const activity = computed(() => {
                 v-if="project.engine === 'renpy'"
                 :versions="engineVersionList(project.engineVersions)"
               />
+              <span
+                v-if="project.activeVersionLabel"
+                class="row-version-badge"
+                :title="`当前版本：${project.activeVersionLabel}`"
+              >
+                <Layers :size="11" aria-hidden="true" />
+                <span>{{ project.activeVersionLabel }}</span>
+              </span>
             </button>
             <span v-if="project.description" class="row-description" :title="project.description">
               {{ project.description }}
@@ -309,6 +317,23 @@ const activity = computed(() => {
   .row-activity { grid-column: 1; grid-row: 3; padding-left: 0; }
   .row-actions { grid-column: 2; grid-row: 3; }
 }
+.row-version-badge {
+  display: inline-flex;
+  max-width: 112px;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--secondary);
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  flex: none;
+}
+.row-version-badge > svg { flex: none; color: var(--accent); }
+.row-version-badge > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) {
   .project-home-row, .icon-button { transition: none; }
 }

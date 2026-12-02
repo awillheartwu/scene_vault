@@ -89,6 +89,7 @@ export interface ProjectOverviewSummary {
   /** Distinct engine versions of this project's installs (e.g. "8.1.3,7");
    *  falls back to the python-major equivalent when unknown. */
   engineVersions: string | null;
+  activeVersionLabel?: string | null;
   archiveOutputSize: string;
   /** Effective archive format after inheritance (keep/png/jpeg/webp). */
   archiveOutputFormat: string;

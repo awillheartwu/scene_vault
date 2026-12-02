@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import {
-  Camera, ChevronRight, CircleAlert, FolderKanban, MoreHorizontal, Pencil, Play, Trash2,
+  Camera, ChevronRight, CircleAlert, FolderKanban, Layers, MoreHorizontal, Pencil, Play, Trash2,
 } from "@lucide/vue";
 import RenpyBadge from "@/components/capture/RenpyBadge.vue";
 import ProjectArchiveSummary from "@/components/project/ProjectArchiveSummary.vue";
@@ -92,6 +92,14 @@ const activity = computed(() => {
         />
         <span v-if="project.activeSessionCount" class="capturing-badge">
           <span aria-hidden="true" />正在捕获
+        </span>
+        <span
+          v-if="project.activeVersionLabel"
+          class="version-badge"
+          :title="`当前版本：${project.activeVersionLabel}`"
+        >
+          <Layers :size="11" aria-hidden="true" />
+          <span>{{ project.activeVersionLabel }}</span>
         </span>
       </span>
     </button>
@@ -263,6 +271,26 @@ const activity = computed(() => {
 .card-cover-badges { position: absolute; top: 10px; right: 10px; left: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .capturing-badge { display: inline-flex; min-height: 24px; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-foreground); font-size: 12px; font-weight: 650; line-height: 1.3; }
 .capturing-badge > span { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.version-badge {
+  display: inline-flex;
+  min-height: 24px;
+  max-width: 118px;
+  margin-left: auto;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid rgb(255 255 255 / 0.18);
+  border-radius: 999px;
+  background: rgb(10 18 22 / 0.72);
+  color: #f2f7f6;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.version-badge > svg { flex: none; opacity: 0.85; }
+.version-badge > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-information {
   position: relative;
   display: flex;

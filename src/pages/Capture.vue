@@ -28,6 +28,7 @@ import {
   FolderInput,
   Image,
   ImageOff,
+  Layers,
   Lock,
   LoaderCircle,
   Pencil,
@@ -126,6 +127,8 @@ const engineOnline = computed(
 );
 const projectId = ref("");
 const activeVersionId = ref<string | null>(null);
+const activeVersionLabel = ref<string | null>(null);
+const versionLabelsById = ref<Record<string, string>>({});
 const noteEditorRef = ref<InstanceType<typeof NoteEditorPanel> | null>(null);
 const versionBarRefreshKey = ref(0);
 
@@ -1054,6 +1057,30 @@ async function createCharacterFromSpeaker() {
   });
 }
 
+function onVersionOverviewLoaded(payload: {
+  activeVersionId: string | null;
+  activeVersionLabel: string | null;
+  versionLabels: Record<string, string>;
+}) {
+  activeVersionId.value = payload.activeVersionId;
+  activeVersionLabel.value = payload.activeVersionLabel;
+  versionLabelsById.value = payload.versionLabels;
+}
+
+const stageVersionInfo = computed<{ label: string; isItemVersion: boolean } | null>(() => {
+  const itemVersionId = selectedItem.value?.projectVersionId ?? null;
+  if (itemVersionId) {
+    const label = versionLabelsById.value[itemVersionId];
+    if (label) {
+      return { label, isItemVersion: true };
+    }
+  }
+  if (activeVersionLabel.value) {
+    return { label: activeVersionLabel.value, isItemVersion: false };
+  }
+  return null;
+});
+
 function normalizePathForCompare(value: string): string {
   return value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
@@ -1604,6 +1631,8 @@ watch(
     // Switching projects clears the previous project's toolbar state before
     // the new state loads.
     activeVersionId.value = null;
+    activeVersionLabel.value = null;
+    versionLabelsById.value = {};
     engineIntegrations.value = [];
     screenshotSettingsOpen.value = false;
     screenshotSettingsWarning.value = null;
@@ -1751,6 +1780,7 @@ onBeforeUnmount(() => {
               :project-id="projectId"
               :disabled="busy"
               @active-changed="activeVersionId = $event"
+              @overview-loaded="onVersionOverviewLoaded"
             />
           </div>
           <form v-if="showProjectForm" class="inline-create" @submit.prevent="createProject">
@@ -1931,6 +1961,18 @@ onBeforeUnmount(() => {
           <div class="capture-heading-row">
             <div class="capture-heading-title">
               <h1 id="capture-title">最新捕获</h1>
+              <span
+                v-if="stageVersionInfo"
+                class="stage-version-pill"
+                :title="
+                  stageVersionInfo.isItemVersion
+                    ? `当前截图所属版本：${stageVersionInfo.label}`
+                    : `当前活跃版本：${stageVersionInfo.label}`
+                "
+              >
+                <Layers :size="12" aria-hidden="true" />
+                <span>{{ stageVersionInfo.label }}</span>
+              </span>
               <span
                 v-if="selectedItem && selectedItem.classification !== 'unclassified'"
                 class="classification-pill"
@@ -2289,7 +2331,19 @@ onBeforeUnmount(() => {
     </div>
 
     <footer class="capture-footer">
-      <div><span class="status-dot active" />{{ activeSession ? "会话运行中" : "会话未开始" }}</div>
+      <div class="footer-status-group">
+        <span class="status-dot active" />
+        <span>{{ activeSession ? "会话运行中" : "会话未开始" }}</span>
+        <span
+          v-if="projectId"
+          class="footer-version-pill"
+          :class="{ unset: !activeVersionLabel }"
+          :title="activeVersionLabel ? `当前活跃版本：${activeVersionLabel}` : '尚未指定当前版本'"
+        >
+          <Layers :size="12" aria-hidden="true" />
+          <span>{{ activeVersionLabel ? `版本 ${activeVersionLabel}` : "未指定版本" }}</span>
+        </span>
+      </div>
       <div class="footer-nav">
         <button type="button" :disabled="!items.length" aria-label="上一张截图" @click="moveSelection(-1)"><ChevronLeft :size="17" />上一张</button>
         <button type="button" :disabled="!items.length" aria-label="下一张截图" @click="moveSelection(1)">下一张<ChevronRight :size="17" /></button>
@@ -2776,6 +2830,67 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 16px;
+}
+
+.stage-version-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 140px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--card));
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.stage-version-pill > svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.stage-version-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.footer-status-group {
+  min-width: 0;
+}
+
+.footer-version-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 150px;
+  height: 22px;
+  margin-left: 4px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--secondary);
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.footer-version-pill.unset {
+  color: var(--muted-foreground);
+}
+
+.footer-version-pill > svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.footer-version-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 </style>

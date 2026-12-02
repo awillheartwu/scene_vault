@@ -306,6 +306,12 @@ pub async fn list_overviews(pool: &SqlitePool) -> Result<Vec<ProjectOverviewSumm
                 FROM project_engine_integrations pei
                 WHERE pei.project_id = p.id
             ) AS engine_versions,
+            (
+                SELECT pv.version_label
+                FROM project_versions pv
+                WHERE pv.project_id = p.id AND pv.is_active = 1
+                LIMIT 1
+            ) AS active_version_label,
             CASE
                 WHEN p.archive_output_size = 'inherit' OR p.archive_output_size = '' THEN ?
                 ELSE p.archive_output_size

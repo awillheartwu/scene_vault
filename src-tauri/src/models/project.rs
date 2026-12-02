@@ -48,6 +48,8 @@ pub struct ProjectOverviewSummary {
     /// commas; falls back to the python-major equivalent (7/8) when the exact
     /// version could not be read.
     pub engine_versions: Option<String>,
+    /// Active release version label of this project, if one is marked active.
+    pub active_version_label: Option<String>,
     /// Effective archive output size after inheritance from the global default.
     pub archive_output_size: String,
     /// Effective archive output format after inheritance.
