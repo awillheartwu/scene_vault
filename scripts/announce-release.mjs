@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 
 const ENV_KEYS = new Set([
+  'PUBLIC_WEB_URL',
   'DISCORD_PUBLISH_URL',
   'DISCORD_PUBLISH_TOKEN',
   'RELEASE_PUBLISH_URL',
@@ -193,7 +194,7 @@ async function main() {
     output(`Usage: node scripts/announce-release.mjs --version vX.Y.Z [options]
   --dry-run                 Print JSON without credentials or network requests
   --notes <path>            Release notes (default: docs/RELEASE_NOTES.md)
-  --release-url <url>       Public release URL (default: detected GitHub remote tag URL)
+  --release-url <url>       Public release URL (overrides PUBLIC_WEB_URL and GitHub remote)
   --title <text>            Announcement title
   --summary <text>          User-facing summary (up to 300 characters)
   --max-highlights <N>      Positive highlight limit (default: 8)
@@ -204,6 +205,7 @@ async function main() {
   --help, -h                Show help
 Environment: DISCORD_PUBLISH_URL or RELEASE_PUBLISH_URL;
              DISCORD_PUBLISH_TOKEN or RELEASE_PUBLISH_TOKEN.
+Optional: PUBLIC_WEB_URL (public repository base or current release URL).
 Requires Node.js 18.3+. Run after pushing the release tag.`);
     return;
   }
@@ -241,7 +243,19 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
   const title = (values.title ?? `Scene Vault ${version} 发布`).trim();
   if (!summary || !title) throw new Error('Title and summary must not be empty.');
   if (highlights.length > limit) notice(`Notice: highlights truncated from ${highlights.length} to ${limit}.`);
-  const releaseUrl = values['release-url'] ?? defaultReleaseUrl(version);
+  const localEnv = await loadLocalEnv();
+  const publicWebUrl = process.env.PUBLIC_WEB_URL?.trim() || localEnv.PUBLIC_WEB_URL;
+  let releaseUrl = values['release-url'];
+  if (releaseUrl === undefined && publicWebUrl) {
+    const parsed = httpUrl(publicWebUrl, 'PUBLIC_WEB_URL');
+    if (parsed.search || parsed.hash || publicWebUrl.includes('?') || publicWebUrl.includes('#')) {
+      throw new Error('PUBLIC_WEB_URL must not contain a query or fragment.');
+    }
+    const cleanBase = publicWebUrl.replace(/\/+$/, '');
+    const releasePath = `/releases/tag/${version}`;
+    releaseUrl = cleanBase.endsWith(releasePath) ? cleanBase : `${cleanBase}${releasePath}`;
+  }
+  releaseUrl ??= defaultReleaseUrl(version);
   httpUrl(releaseUrl, '--release-url');
   const payload = {
     idempotencyKey: `release:scene-vault:${version}`,
@@ -259,13 +273,15 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
     output(JSON.stringify(payload, null, 2));
     return;
   }
-  const localEnv = await loadLocalEnv();
   const readEnv = (key) => process.env[key]?.trim() || localEnv[key] || '';
   const base = readEnv('DISCORD_PUBLISH_URL') || readEnv('RELEASE_PUBLISH_URL');
   const baseUrl = base.replace(/\/+$/, '');
   const token = readEnv('DISCORD_PUBLISH_TOKEN') || readEnv('RELEASE_PUBLISH_TOKEN');
   if (!baseUrl || !token) throw new Error('Publish URL and token are required (set env vars or repo-root .env.local / .env).');
   const parsed = httpUrl(baseUrl, 'Publish base URL');
+  if (parsed.hostname === 'github.com' || parsed.hostname.endsWith('.github.com')) {
+    throw new Error('Publish API URL must not point to GitHub; use PUBLIC_WEB_URL or --release-url for the public release link.');
+  }
   if (parsed.search || parsed.hash) throw new Error('Publish base URL must not contain a query or fragment.');
   if (values['check-release']) await checkRelease(releaseUrl);
   const response = await fetch(`${baseUrl}/api/publish/releases`, {

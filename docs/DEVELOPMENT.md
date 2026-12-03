@@ -289,8 +289,9 @@ CI 在安装工具和构建前校验发布提交已进入 `main`；手动运行�
   附带“若下载链接暂时 404 说明正在云端编译”提示（`--no-building-note` 可关闭）；
   默认省略 `mentionRole` 由服务端按规则提醒成员（正文不要手写 `@` 提醒，静默热修可加
   `--silent` 传入 `mentionRole: null`）；
-  发送前可加 `--dry-run` 预览 JSON，自动从 `github`、`origin`（含推送地址）及其他远端
-  识别发布链接。后续 `docs/RELEASE_NOTES.md` 版本条目的首段应先写 1–2 句面向用户的摘要。
+  发送前可加 `--dry-run` 预览 JSON；发布链接优先级为 `--release-url` > 可选的
+  `PUBLIC_WEB_URL`（公开仓库基址或当前版本链接）> git remote（`github`、`origin` 含推送地址及其他远端）。
+  后续 `docs/RELEASE_NOTES.md` 版本条目的首段应先写 1–2 句面向用户的摘要。
 
 ### 构建排错（本机）
 
