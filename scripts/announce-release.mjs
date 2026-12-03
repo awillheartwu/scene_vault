@@ -158,6 +158,18 @@ function defaultReleaseUrl(version) {
   throw new Error('No supported GitHub remote found; supply --release-url.');
 }
 
+function defaultPublishedAt(version) {
+  const ref = `refs/tags/${version}`;
+  const options = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] };
+  try {
+    execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], options);
+    const raw = execFileSync('git', ['log', '-1', '--format=%cI', ref], options).trim();
+    return new Date(raw).toISOString();
+  } catch {
+    return undefined;
+  }
+}
+
 function responseField(value) {
   if (!['string', 'number', 'boolean'].includes(typeof value)) return '';
   return Array.from(redact(value).replace(/[\p{Cc}\p{Cf}]/gu, '').trim()).slice(0, 64).join('');
@@ -198,7 +210,7 @@ async function main() {
   --title <text>            Announcement title
   --summary <text>          User-facing summary (up to 300 characters)
   --max-highlights <N>      Positive highlight limit (default: 8)
-  --published-at <iso>      ISO 8601 timestamp (default: current UTC time)
+  --published-at <iso>      ISO 8601 timestamp (default: git tag time if present, else omitted)
   --check-release           Verify public release URL returns HTTP 2xx before sending
   --no-building-note        Omit the default "404 means CI is still building" note
   --silent                  Suppress default role mention (sends mentionRole: null)
@@ -223,14 +235,16 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
   if (!/^[1-9]\d*$/.test(values['max-highlights']) || !Number.isSafeInteger(limit)) {
     throw new Error('--max-highlights must be a positive integer.');
   }
-  const publishedAt = values['published-at'] ?? new Date().toISOString();
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(publishedAt) || !Number.isFinite(Date.parse(publishedAt))) {
-    throw new Error('--published-at must be an ISO 8601 timestamp with a timezone.');
-  }
-  // Date.parse normalizes impossible calendar dates such as February 30.
-  const calendarDate = publishedAt.slice(0, 10);
-  if (new Date(`${calendarDate}T00:00:00Z`).toISOString().slice(0, 10) !== calendarDate) {
-    throw new Error('--published-at must contain a valid calendar date.');
+  const publishedAt = values['published-at'] ?? defaultPublishedAt(version);
+  if (values['published-at'] !== undefined) {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(publishedAt) || !Number.isFinite(Date.parse(publishedAt))) {
+      throw new Error('--published-at must be an ISO 8601 timestamp with a timezone.');
+    }
+    // Date.parse normalizes impossible calendar dates such as February 30.
+    const calendarDate = publishedAt.slice(0, 10);
+    if (new Date(`${calendarDate}T00:00:00Z`).toISOString().slice(0, 10) !== calendarDate) {
+      throw new Error('--published-at must contain a valid calendar date.');
+    }
   }
   const section = extractSection(await readFile(values.notes, 'utf8'), plainVersion);
   const highlights = extractHighlights(section);
@@ -266,7 +280,7 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
     summary,
     highlights: highlights.slice(0, limit),
     releaseUrl,
-    publishedAt,
+    ...(publishedAt !== undefined ? { publishedAt } : {}),
     ...(values.silent ? { mentionRole: null } : {}),
   };
   if (values['dry-run']) {
