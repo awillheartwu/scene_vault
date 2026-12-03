@@ -149,6 +149,7 @@ async function main() {
     'published-at': { type: 'string' },
     'check-release': { type: 'boolean' },
     'no-building-note': { type: 'boolean' },
+    silent: { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) {
@@ -162,6 +163,7 @@ async function main() {
   --published-at <iso>      ISO 8601 timestamp (default: current UTC time)
   --check-release           Verify public release URL returns HTTP 2xx before sending
   --no-building-note        Omit the default "404 means CI is still building" note
+  --silent                  Suppress default role mention (sends mentionRole: null)
   --help, -h                Show help
 Environment: DISCORD_PUBLISH_URL or RELEASE_PUBLISH_URL;
              DISCORD_PUBLISH_TOKEN or RELEASE_PUBLISH_TOKEN.
@@ -214,6 +216,7 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
     highlights: highlights.slice(0, limit),
     releaseUrl,
     publishedAt,
+    ...(values.silent ? { mentionRole: null } : {}),
   };
   if (values['dry-run']) {
     output(JSON.stringify(payload, null, 2));
