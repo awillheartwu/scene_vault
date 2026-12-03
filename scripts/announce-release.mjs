@@ -3,14 +3,51 @@ import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 
+const ENV_KEYS = new Set([
+  'DISCORD_PUBLISH_URL',
+  'DISCORD_PUBLISH_TOKEN',
+  'RELEASE_PUBLISH_URL',
+  'RELEASE_PUBLISH_TOKEN',
+]);
+const loadedSecrets = new Set();
+
 // Sanitize every output channel, including errors and user-supplied overrides.
 function redact(value) {
   let text = String(value);
-  for (const secret of [process.env.DISCORD_PUBLISH_TOKEN, process.env.RELEASE_PUBLISH_TOKEN]) {
+  for (const secret of [process.env.DISCORD_PUBLISH_TOKEN, process.env.RELEASE_PUBLISH_TOKEN, ...loadedSecrets]) {
     if (secret) text = text.replaceAll(secret, '[REDACTED]');
     if (secret?.trim()) text = text.replaceAll(secret.trim(), '[REDACTED]');
   }
   return text;
+}
+
+async function loadLocalEnv() {
+  const values = {};
+  for (const name of ['.env.local', '.env']) {
+    let raw;
+    try {
+      raw = await readFile(new URL(`../${name}`, import.meta.url), 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      throw error;
+    }
+    for (const line of raw.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const match = trimmed.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+      if (!match || !ENV_KEYS.has(match[1]) || match[1] in values) continue;
+      let val = match[2].trim();
+      if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+        val = val.slice(1, -1);
+      }
+      val = val.trim();
+      if (val) {
+        values[match[1]] = val;
+        if (match[1].endsWith('_TOKEN')) loadedSecrets.add(val);
+      }
+    }
+  }
+  return values;
 }
 
 const notice = (message) => process.stderr.write(`${redact(message)}\n`);
@@ -222,10 +259,12 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
     output(JSON.stringify(payload, null, 2));
     return;
   }
-  const base = process.env.DISCORD_PUBLISH_URL?.trim() || process.env.RELEASE_PUBLISH_URL?.trim();
-  const baseUrl = base?.replace(/\/+$/, '');
-  const token = process.env.DISCORD_PUBLISH_TOKEN?.trim() || process.env.RELEASE_PUBLISH_TOKEN?.trim();
-  if (!baseUrl || !token) throw new Error('Publish URL and token environment variables are required for live sends.');
+  const localEnv = await loadLocalEnv();
+  const readEnv = (key) => process.env[key]?.trim() || localEnv[key] || '';
+  const base = readEnv('DISCORD_PUBLISH_URL') || readEnv('RELEASE_PUBLISH_URL');
+  const baseUrl = base.replace(/\/+$/, '');
+  const token = readEnv('DISCORD_PUBLISH_TOKEN') || readEnv('RELEASE_PUBLISH_TOKEN');
+  if (!baseUrl || !token) throw new Error('Publish URL and token are required (set env vars or repo-root .env.local / .env).');
   const parsed = httpUrl(baseUrl, 'Publish base URL');
   if (parsed.search || parsed.hash) throw new Error('Publish base URL must not contain a query or fragment.');
   if (values['check-release']) await checkRelease(releaseUrl);

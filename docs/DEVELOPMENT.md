@@ -279,9 +279,10 @@ CI 在安装工具和构建前校验发布提交已进入 `main`；手动运行�
   版本一致性和陈旧安装包清理，不构建、不下载、不创建标签；把版本替换为当前版本。
 - **发布**：推送指向已合入 `main` 提交的 `v*` 标签到 GitHub，触发 Actions 构建双包挂
   Release，CI 从标签名读取版本号；patch 自动累加和 `dev` 推送都不会触发发布。
-- **发布公告**：使用 Node.js 18.3+，内置于本地发版收尾步骤。提前在本地环境配置
-  `RELEASE_PUBLISH_URL`、`RELEASE_PUBLISH_TOKEN`（也支持优先读取
-  `DISCORD_PUBLISH_URL`、`DISCORD_PUBLISH_TOKEN`）后，在推送 `vX.Y.Z` 标签后自动执行
+- **发布公告**：使用 Node.js 18.3+，内置于本地发版收尾步骤。提前通过环境变量或仓库根
+  目录被忽略的 `.env.local` / `.env` 配置 `RELEASE_PUBLISH_URL`、`RELEASE_PUBLISH_TOKEN`
+  （进程环境变量优先，也支持优先读取 `DISCORD_PUBLISH_URL`、`DISCORD_PUBLISH_TOKEN`）后，
+  在推送 `vX.Y.Z` 标签后自动执行
   `node scripts/announce-release.mjs --version vX.Y.Z`（或本地打包时传
   `release-windows.ps1 -Version X.Y.Z -CreateTag -Announce`，CI 环境自动跳过）。
   脚本默认不探测 GitHub Release 404（可传 `--check-release` 启用），并在摘要末尾自动
