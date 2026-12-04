@@ -90,6 +90,8 @@ export interface ProjectOverviewSummary {
    *  falls back to the python-major equivalent when unknown. */
   engineVersions: string | null;
   activeVersionLabel?: string | null;
+  totalEffectivePlaySeconds: number | null;
+  externalBindingSummary: string | null;
   archiveOutputSize: string;
   /** Effective archive format after inheritance (keep/png/jpeg/webp). */
   archiveOutputFormat: string;
@@ -1377,6 +1379,8 @@ export interface ProjectGameLaunchOption {
   engineRoot: string;
   executable: string;
   gameName: string;
+  projectVersionId: string | null;
+  versionLabel: string | null;
   /** Best guess for the main executable; the menu keeps the alternatives. */
   recommended: boolean;
 }
@@ -1479,14 +1483,12 @@ export const engineApi = {
     projectId: string,
     integrationId?: string,
     executable?: string,
-    projectVersionId?: string | null,
   ) =>
     invoke<ProjectGameLaunchOption>("launch_project_game", {
       input: {
         projectId,
         ...(integrationId ? { integrationId } : {}),
         ...(executable ? { executable } : {}),
-        ...(projectVersionId ? { projectVersionId } : {}),
       },
     }),
 };

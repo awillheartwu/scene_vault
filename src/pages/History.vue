@@ -609,16 +609,30 @@ onBeforeUnmount(() => {
               @click.stop
               @keydown.stop
             />
-            <button type="button" class="history-row-select" data-context-allow :aria-label="`查看 ${pathFileName(entry.sourcePath)}`">
+            <button
+              type="button"
+              class="history-row-select"
+              data-context-allow
+              :aria-label="`查看 ${pathFileName(entry.sourcePath)}`"
+              :aria-describedby="`history-version-${entry.id}`"
+            >
             <div class="history-thumb"><CaptureThumbnail :item="entry" variant="destination" fallback-variant="source" /></div>
             <div class="history-main">
               <strong>{{ pathFileName(entry.sourcePath) }}</strong>
               <span>
                 {{ new Date(entry.capturedAt).toLocaleString() }} · {{ entry.projectName }}
-                <template v-if="entry.versionLabel"> · {{ entry.versionLabel }}</template>
               </span>
             </div>
             <div class="history-character"><UserRound :size="15" /><span>{{ entry.characterName || "未标记" }}</span></div>
+            <div
+              :id="`history-version-${entry.id}`"
+              class="history-version"
+              :class="{ unassigned: !entry.versionLabel }"
+              :title="entry.versionLabel ?? '未归属版本'"
+            >
+              <Layers :size="11" aria-hidden="true" />
+              <span>{{ entry.versionLabel ?? "未归属版本" }}</span>
+            </div>
             <div class="history-media">
               <span>原图 {{ formatResolution(entry.sourceImage?.width, entry.sourceImage?.height) ?? "—" }}</span>
               <span>归档 {{ formatResolution(entry.destinationImage?.width, entry.destinationImage?.height) ?? "—" }}</span>
@@ -899,12 +913,37 @@ onBeforeUnmount(() => {
 
 .history-row {
   position: relative;
-  grid-template-columns: 116px minmax(0, 1fr) minmax(60px, 90px) 138px minmax(80px, 110px);
+  grid-template-columns: 116px minmax(0, 1fr) minmax(60px, 90px) minmax(88px, 128px) 138px minmax(80px, 110px);
   gap: 12px;
 }
 .history-row.reset-selected { background: color-mix(in srgb, var(--accent) 12%, var(--card)); box-shadow: inset 3px 0 0 var(--accent); }
 .history-row-select { display: contents; color: inherit; text-align: left; cursor: pointer; }
 .history-row:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.history-version {
+  display: flex;
+  width: fit-content;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 9%, var(--card));
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+.history-version.unassigned {
+  border-color: var(--border);
+  background: var(--secondary);
+  color: var(--muted-foreground);
+}
+
+.history-version > svg { flex: none; }
+.history-version > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .history-media {
   display: flex;
@@ -966,8 +1005,8 @@ onBeforeUnmount(() => {
 
 @media (max-width: 900px) {
   .history-row {
-    min-width: 520px;
-    grid-template-columns: 72px minmax(120px, 1fr) 64px 124px 88px;
+    min-width: 564px;
+    grid-template-columns: 72px minmax(112px, 1fr) 64px 88px 98px 72px;
     gap: 8px;
     padding: 10px 8px;
   }

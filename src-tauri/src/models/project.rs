@@ -50,6 +50,10 @@ pub struct ProjectOverviewSummary {
     pub engine_versions: Option<String>,
     /// Active release version label of this project, if one is marked active.
     pub active_version_label: Option<String>,
+    /// All recorded effective playtime, including sessions without a release version.
+    pub total_effective_play_seconds: Option<i64>,
+    /// Local connector and remote work labels for the Home badge tooltip.
+    pub external_binding_summary: Option<String>,
     /// Effective archive output size after inheritance from the global default.
     pub archive_output_size: String,
     /// Effective archive output format after inheritance.

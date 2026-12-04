@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use sqlx::SqlitePool;
 
@@ -19,6 +22,14 @@ const NON_LAUNCHABLE_MARKERS: [&str; 7] = [
     "updater",
 ];
 
+#[derive(sqlx::FromRow)]
+struct GameInstallation {
+    integration_id: String,
+    engine_root: String,
+    project_version_id: Option<String>,
+    version_label: Option<String>,
+}
+
 /// Every launchable executable of one project, best guess first.
 pub async fn launch_options(
     pool: &SqlitePool,
@@ -29,16 +40,30 @@ pub async fn launch_options(
             "project id cannot be empty".to_owned(),
         ));
     }
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, engine_root FROM project_engine_integrations WHERE project_id = ? ORDER BY installed_at ASC, id ASC",
+    let rows: Vec<GameInstallation> = sqlx::query_as(
+        r#"
+        SELECT engine.id AS integration_id, engine.engine_root,
+               version.id AS project_version_id, version.version_label
+        FROM project_engine_integrations engine
+        LEFT JOIN project_version_installations installation ON installation.id = (
+            SELECT id FROM project_version_installations
+            WHERE project_id = engine.project_id AND engine_integration_id = engine.id
+                AND status = 'present'
+            ORDER BY created_at DESC, id DESC LIMIT 1
+        )
+        LEFT JOIN project_versions version ON version.id = installation.project_version_id
+            AND version.project_id = engine.project_id
+        WHERE engine.project_id = ?
+        ORDER BY engine.installed_at ASC, engine.id ASC
+        "#,
     )
     .bind(project_id)
     .fetch_all(pool)
     .await?;
     let mut options = Vec::new();
-    for (integration_id, engine_root) in rows {
-        let root = PathBuf::from(&engine_root);
-        let candidates = game_executables(&root);
+    for installation in rows {
+        let root = Path::new(&installation.engine_root);
+        let candidates = game_executables(root);
         if candidates.is_empty() {
             continue;
         }
@@ -52,10 +77,12 @@ pub async fn launch_options(
         // or tools) is the user's choice; the best guess is recommended.
         for (index, executable) in candidates.into_iter().enumerate() {
             options.push(ProjectGameLaunchOption {
-                integration_id: integration_id.clone(),
-                engine_root: engine_root.clone(),
+                integration_id: installation.integration_id.clone(),
+                engine_root: installation.engine_root.clone(),
                 executable: capture_service::path_to_string(&executable),
                 game_name: game_name.clone(),
+                project_version_id: installation.project_version_id.clone(),
+                version_label: installation.version_label.clone(),
                 recommended: index == 0,
             });
         }
@@ -143,7 +170,7 @@ pub async fn launch(
     let executable = PathBuf::from(&selected.executable);
     let engine_root = PathBuf::from(&selected.engine_root);
     let mut installation: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT id, project_version_id FROM project_version_installations WHERE project_id = ? AND engine_integration_id = ? ORDER BY (status = 'present') DESC, created_at DESC LIMIT 1",
+        "SELECT id, project_version_id FROM project_version_installations WHERE project_id = ? AND engine_integration_id = ? AND status = 'present' ORDER BY created_at DESC, id DESC LIMIT 1",
     ).bind(project_id).bind(&selected.integration_id).fetch_optional(pool).await?;
     if installation.is_none() {
         let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -157,17 +184,12 @@ pub async fn launch(
         transaction.commit().await?;
         installation = Some((row.id, row.project_version_id));
     }
-    let explicit = input
-        .project_version_id
-        .as_deref()
-        .or_else(|| installation.as_ref().and_then(|row| row.1.as_deref()));
-    let version_id =
-        super::project_version_service::session_version(pool, project_id, explicit).await?;
+    let version_id = installation.as_ref().and_then(|row| row.1.as_deref());
     let session = super::play_session_service::spawn_and_track(
         pool,
         app,
         project_id,
-        version_id.as_deref(),
+        version_id,
         installation.as_ref().map(|row| row.0.as_str()),
         &executable,
         &engine_root,
@@ -186,8 +208,8 @@ pub async fn launch(
 /// Executables of a Ren'Py game root, most plausible first: an executable
 /// named like the folder wins, then the largest file; installers and helper
 /// binaries are excluded. Only the root is scanned, which is where Ren'Py
-/// ships its launcher. Callers receive every candidate so an ambiguous
-/// folder becomes the user's choice instead of a silent guess.
+/// ships its launcher. A 32-bit variant is kept when its matching base
+/// executable is absent.
 fn game_executables(engine_root: &Path) -> Vec<PathBuf> {
     let folder = engine_root
         .file_name()
@@ -247,6 +269,14 @@ fn game_executables(engine_root: &Path) -> Vec<PathBuf> {
         let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
         candidates.push((rank, size, name, path));
     }
+    let names: HashSet<String> = candidates.iter().map(|entry| entry.2.clone()).collect();
+    candidates.retain(|(_, _, name, _)| {
+        let Some(base) = name.strip_suffix("32.exe") else {
+            return true;
+        };
+        let base = base.trim_end_matches(['-', '_', ' ']);
+        base.is_empty() || !names.contains(&format!("{base}.exe"))
+    });
     candidates.sort_by(|left, right| {
         left.0
             .cmp(&right.0)

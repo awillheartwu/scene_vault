@@ -312,6 +312,25 @@ pub async fn list_overviews(pool: &SqlitePool) -> Result<Vec<ProjectOverviewSumm
                 WHERE pv.project_id = p.id AND pv.is_active = 1
                 LIMIT 1
             ) AS active_version_label,
+            (
+                SELECT SUM(ps.effective_duration_seconds)
+                FROM play_sessions ps
+                WHERE ps.project_id = p.id
+            ) AS total_effective_play_seconds,
+            (
+                SELECT GROUP_CONCAT(binding_label, CHAR(10))
+                FROM (
+                    SELECT profiles.name || ' · ' || COALESCE(
+                        NULLIF(TRIM(bindings.external_work_title), ''),
+                        NULLIF(TRIM(bindings.external_work_slug), ''),
+                        bindings.external_work_id
+                    ) AS binding_label
+                    FROM project_external_bindings bindings
+                    JOIN external_connector_profiles profiles ON profiles.id = bindings.profile_id
+                    WHERE bindings.project_id = p.id
+                    ORDER BY profiles.name COLLATE NOCASE, profiles.id
+                )
+            ) AS external_binding_summary,
             CASE
                 WHEN p.archive_output_size = 'inherit' OR p.archive_output_size = '' THEN ?
                 ELSE p.archive_output_size

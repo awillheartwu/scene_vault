@@ -27,6 +27,7 @@ import ProjectHomeCard from "@/components/project/ProjectHomeCard.vue";
 import ProjectHomeList from "@/components/project/ProjectHomeList.vue";
 import { toast } from "@/lib/toast";
 import { useContextMenu } from "@/composables/useContextMenu";
+import { useTauriEventListeners } from "@/composables/useTauriEventListeners";
 import {
   captureApi,
   engineApi,
@@ -34,6 +35,7 @@ import {
   type ProjectArchiveUsage,
   type ProjectOverviewSummary,
 } from "@/lib/capture-api";
+import type { PlaySessionUpdatedEvent } from "@/lib/play-session-api";
 
 type ViewMode = "grid" | "list";
 type SortMode = "recent" | "attention" | "name" | "captures" | "created" | "size";
@@ -47,6 +49,7 @@ const router = useRouter();
 const projects = ref<ProjectOverviewSummary[]>([]);
 const archiveUsage = ref<Record<string, ProjectArchiveUsage>>({});
 let loadGeneration = 0;
+let playtimeRefreshGeneration = 0;
 let activeArchiveRequestId: string | null = null;
 const runtime = ref<CaptureRuntimeStatus | null>(null);
 const loading = ref(true);
@@ -83,6 +86,7 @@ const deleteTarget = ref<ProjectOverviewSummary | null>(null);
 const page = ref(1);
 const pageSize = ref(50);
 const projectMenu = useContextMenu();
+const { listen } = useTauriEventListeners();
 
 function onProjectContext(event: MouseEvent, project: ProjectOverviewSummary) {
   projectMenu.open(event, [
@@ -179,6 +183,9 @@ const globalPendingCount = computed(() =>
 
 onMounted(() => {
   void initialize();
+  void listen<PlaySessionUpdatedEvent>("play-sessions:updated", ({ payload }) => {
+    if (payload.status !== "running") void refreshPlaytime();
+  }).catch(() => undefined);
 });
 
 onUnmounted(() => {
@@ -189,6 +196,7 @@ onUnmounted(() => {
 async function initialize() {
   cancelArchiveUsage();
   const generation = ++loadGeneration;
+  const playtimeGeneration = playtimeRefreshGeneration;
   loading.value = true;
   errorMessage.value = "";
   archiveUsage.value = {};
@@ -201,12 +209,25 @@ async function initialize() {
     projects.value = overviews;
     runtime.value = status;
     if (overviews.length) void loadArchiveUsage(generation);
+    if (playtimeGeneration !== playtimeRefreshGeneration) void refreshPlaytime();
   } catch (error) {
     if (generation === loadGeneration) {
       errorMessage.value = error instanceof Error ? error.message : String(error);
     }
   } finally {
     if (generation === loadGeneration) loading.value = false;
+  }
+}
+
+async function refreshPlaytime() {
+  const generation = loadGeneration;
+  const request = ++playtimeRefreshGeneration;
+  try {
+    const overviews = await captureApi.listProjectOverviews();
+    if (generation !== loadGeneration || request !== playtimeRefreshGeneration) return;
+    projects.value = overviews;
+  } catch (error) {
+    console.warn("刷新项目游玩时长失败", error);
   }
 }
 
@@ -511,7 +532,6 @@ function createProject() {
   --home-muted: var(--muted-foreground);
   --home-count: #7d350e;
   --home-size: #24547e;
-  --home-spec: #5e456f;
   --home-warn: #925b08;
   --home-info: #315fa8;
   --home-danger: #b02c29;
@@ -531,7 +551,6 @@ function createProject() {
   --home-foreground: #f7fafc;
   --home-count: #67e0d0;
   --home-size: #8ed0f5;
-  --home-spec: #d0bae4;
   --home-warn: #ffd073;
   --home-info: #8ed0f5;
   --home-danger: #ff8b8b;

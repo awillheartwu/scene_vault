@@ -259,7 +259,7 @@
   .responsive-detail-body { min-height: 0; flex: 1; overflow-y: auto; }
   @keyframes detail-drawer-in { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: translateX(0); } }
   .capture-page { --capture-bg: var(--bg-gradient); --capture-surface: var(--card); --capture-surface-2: var(--secondary); --capture-border: var(--border); --capture-muted: var(--muted-foreground); --capture-accent: var(--accent); display: grid; height: 100%; min-height: 0; grid-template-rows: auto auto minmax(0, 1fr) 44px; background: var(--capture-bg); color: var(--foreground); }
-  .capture-toolbar { position: relative; min-width: 0; border-bottom: 1px solid color-mix(in srgb, var(--capture-border) 75%, transparent); background: color-mix(in srgb, var(--sidebar) 66%, transparent); backdrop-filter: var(--panel-blur); box-shadow: var(--inner-highlight), 0 8px 26px -18px rgba(0, 0, 0, .3); }
+  .capture-toolbar { position: relative; z-index: 10; min-width: 0; border-bottom: 1px solid color-mix(in srgb, var(--capture-border) 75%, transparent); background: color-mix(in srgb, var(--sidebar) 66%, transparent); backdrop-filter: var(--panel-blur); box-shadow: var(--inner-highlight), 0 8px 26px -18px rgba(0, 0, 0, .3); }
   .session-rail { display: grid; min-width: 0; grid-template-columns: minmax(310px, 1.25fr) minmax(200px, .8fr) minmax(240px, 1fr) minmax(160px, .65fr); }
   .session-stage { position: relative; min-width: 0; padding: 10px 14px; border-right: 1px solid color-mix(in srgb, var(--capture-border) 75%, transparent); }
   .session-stage-heading { display: flex; min-width: 0; align-items: center; gap: 8px; margin-bottom: 9px; }
@@ -302,15 +302,12 @@
   .stop-button:hover:not(:disabled), .start-button:hover:not(:disabled) { transform: translateY(-1px); }
   .stop-button:active:not(:disabled), .start-button:active:not(:disabled) { transform: translateY(0) scale(.98); }
   .start-button:hover:not(:disabled) { filter: brightness(1.06); }
-  .session-tools-shelf { display: flex; min-height: 38px; align-items: center; gap: 12px; padding: 5px 18px; border-top: 1px solid color-mix(in srgb, var(--capture-border) 62%, transparent); background: color-mix(in srgb, var(--card) 36%, transparent); }
-  .session-tools-shelf.collapsed { justify-content: center; }
+  .session-tools-shelf { display: flex; min-height: 38px; align-items: center; padding: 5px 18px; border-top: 1px solid color-mix(in srgb, var(--capture-border) 62%, transparent); background: color-mix(in srgb, var(--card) 36%, transparent); }
   .session-tools-actions { position: relative; display: flex; min-width: 0; flex: 1; align-items: center; gap: 6px; }
-  .session-tools-actions button, .session-tools-toggle { display: flex; height: 30px; flex: none; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted-foreground); font-size: 11px; }
-  .session-tools-actions button { color: var(--foreground); }
-  .session-tools-actions button:hover:not(:disabled), .session-tools-toggle:hover { border-color: color-mix(in srgb, var(--accent) 24%, var(--border)); background: color-mix(in srgb, var(--foreground) 6%, transparent); color: var(--accent); }
+  .session-tools-actions button { display: flex; height: 30px; flex: none; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--foreground); font-size: 11px; }
+  .session-tools-actions button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 24%, var(--border)); background: color-mix(in srgb, var(--foreground) 6%, transparent); color: var(--accent); }
   .session-tools-actions .recognition-action { color: var(--accent); }
   .session-tools-hint { min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
-  .session-tools-toggle { margin-left: auto; }
   .engine-uninstall-list { position: absolute; z-index: 40; top: 36px; left: 12px; display: flex; flex-direction: column; gap: 2px; min-width: 320px; max-width: 460px; padding: 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); box-shadow: 0 14px 34px rgba(0, 0, 0, 0.4); }
   .engine-uninstall-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 7px; }
   .engine-uninstall-row:hover { background: color-mix(in srgb, var(--foreground) 6%, transparent); }
@@ -320,7 +317,8 @@
   .game-launch-list { position: absolute; z-index: 40; top: 36px; left: 12px; display: flex; flex-direction: column; gap: 2px; min-width: 320px; max-width: 460px; padding: 6px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); box-shadow: 0 14px 34px rgba(0, 0, 0, 0.4); }
   .game-launch-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 7px; }
   .game-launch-row:hover { background: color-mix(in srgb, var(--foreground) 6%, transparent); }
-  .game-launch-row span { flex: 1; min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+  .game-launch-label { flex: 1; min-width: 0; overflow: hidden; color: var(--muted-foreground); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+  .game-launch-current { flex: none; color: var(--ok); font-size: 10.5px; font-weight: 600; white-space: nowrap; }
   .game-launch-row button { flex: none; height: 24px; padding: 0 9px; border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border)); border-radius: 6px; background: transparent; color: var(--foreground); font-size: 11px; }
   .game-launch-row button:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
   .capture-alert { display: flex; align-items: center; gap: 9px; padding: 9px 20px; border-bottom: 1px solid color-mix(in srgb, var(--destructive) 45%, var(--border)); background: color-mix(in srgb, var(--destructive) 14%, var(--card)); color: var(--destructive); font-size: 13px; }

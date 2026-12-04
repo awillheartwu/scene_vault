@@ -20,7 +20,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   CircleStop,
   FileText,
   FolderOpen,
@@ -259,7 +258,6 @@ const showProjectForm = ref(false);
 const renameTarget = ref<Project | null>(null);
 const labelPanelOpen = ref(false);
 const rightPanelTab = ref<"label" | "note">("label");
-const sessionToolsOpen = ref(true);
 const showCharacterForm = ref(true);
 const newProjectName = ref("");
 const newCharacterName = ref("");
@@ -841,18 +839,6 @@ async function detectAndMaybeInstallEngine(path: string) {
   }
 }
 
-function formatLaunchOptionLabel(option: ProjectGameLaunchOption): string {
-  const duplicateName =
-    gameLaunchOptions.value.filter((item) => item.gameName === option.gameName).length > 1;
-  if (!duplicateName) {
-    return `${option.gameName} · ${pathFileName(option.executable)}`;
-  }
-  const parts = option.engineRoot.replace(/\\/g, "/").split("/").filter(Boolean);
-  const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
-  const prefix = parent ? `${parent} / ${option.gameName}` : option.gameName;
-  return `${prefix} · ${pathFileName(option.executable)}`;
-}
-
 async function launchProjectGame() {
   const current = projectId.value;
   if (!current || busy.value) return;
@@ -880,7 +866,6 @@ async function startProjectGame(project: string, option: ProjectGameLaunchOption
       project,
       option.integrationId,
       option.executable,
-      activeVersionId.value,
     );
     toast.success(`已启动游戏：${launched.gameName}（已自动开始记录游玩时长）`);
     gameLaunchOpen.value = false;
@@ -1153,10 +1138,12 @@ async function confirmCreateAndBindSourceVersion() {
       projectVersionId: targetVersionId,
       installDirectory: directory,
     });
+    if (projectId.value !== current) return;
     activeVersionId.value = targetVersionId;
     versionBarRefreshKey.value += 1;
     sourceVersionLinkOpen.value = false;
     toast.success(`已将「${pathFileName(directory)}」绑定至版本「${targetLabel}」并设为当前活跃版本`);
+    await refreshRecentCaptures();
   } catch (error) {
     toast.error(normalizeError(error));
   } finally {
@@ -1841,8 +1828,8 @@ onBeforeUnmount(() => {
         </section>
       </div>
 
-      <div class="session-tools-shelf" :class="{ collapsed: !sessionToolsOpen }">
-        <div v-show="sessionToolsOpen" class="session-tools-actions">
+      <div class="session-tools-shelf">
+        <div class="session-tools-actions">
           <button type="button" :disabled="busy" @click="addSourceDir">
             <FolderPlus :size="16" />添加截图目录
           </button>
@@ -1869,9 +1856,13 @@ onBeforeUnmount(() => {
               :key="option.executable"
               class="game-launch-row"
             >
-              <span :title="option.executable">
-                {{ formatLaunchOptionLabel(option) }}{{ option.recommended ? "（推荐）" : "" }}
+              <span class="game-launch-label" :title="option.executable">
+                {{ option.versionLabel ?? "未知版本" }} / {{ pathFileName(option.executable) }}
               </span>
+              <span
+                v-if="option.projectVersionId && option.projectVersionId === activeVersionId"
+                class="game-launch-current"
+              >当前版本</span>
               <button type="button" :disabled="busy" @click="startProjectGame(projectId, option)">
                 启动
               </button>
@@ -1938,16 +1929,6 @@ onBeforeUnmount(() => {
           </template>
           <span class="session-tools-hint">目录调整在下次开始会话时生效</span>
         </div>
-        <button
-          type="button"
-          class="session-tools-toggle"
-          :aria-expanded="sessionToolsOpen"
-          @click="sessionToolsOpen = !sessionToolsOpen"
-        >
-          {{ sessionToolsOpen ? "收起会话工具" : "展开会话工具" }}
-          <ChevronUp v-if="sessionToolsOpen" :size="15" />
-          <ChevronDown v-else :size="15" />
-        </button>
       </div>
     </header>
 
@@ -2455,17 +2436,19 @@ onBeforeUnmount(() => {
             type="button"
             class="secondary-action"
             :disabled="busy"
+            title="仅停止监听，保留版本安装记录"
             @click="confirmRemoveSourceOnly"
           >
-            仅停止监听（保留版本安装记录）
+            仅停止监听
           </button>
           <button
             type="button"
             class="primary-action"
             :disabled="busy"
+            title="移除关联前先做删包安全预检（推荐）"
             @click="proceedToSafeInstallationRemoval"
           >
-            移除关联 / 删包前安全预检（推荐）
+            移除前预检
           </button>
         </div>
       </DialogContent>

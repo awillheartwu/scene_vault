@@ -1,6 +1,6 @@
 use std::{collections::HashSet, path::Path};
 
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 use tauri::AppHandle;
 use uuid::Uuid;
 
@@ -447,6 +447,16 @@ pub async fn bind_installation(
         }
     }
     install_metrics_service::backfill_version(&mut transaction, &row).await?;
+    if let Some(version_id) = row.project_version_id.as_deref().filter(|_| version_changed) {
+        assign_installation_captures(
+            &mut transaction,
+            &row.project_id,
+            &row.install_directory,
+            version_id,
+            previous_version_id.is_some(),
+        )
+        .await?;
+    }
     if input.add_capture_source {
         let source_norm = normalized_path(&directory);
         let destination: Option<String> =
@@ -483,6 +493,58 @@ pub async fn bind_installation(
     }
     transaction.commit().await?;
     Ok(row)
+}
+
+async fn assign_installation_captures(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+    directory: &str,
+    version_id: &str,
+    rebind: bool,
+) -> Result<(), AppError> {
+    let root = normalized_path(directory);
+    let installation_paths: Vec<String> = sqlx::query_scalar(
+        "SELECT install_directory FROM project_version_installations WHERE project_id = ? AND status = 'present'",
+    )
+    .bind(project_id)
+    .fetch_all(&mut *connection)
+    .await?;
+    let nested_roots: Vec<String> = installation_paths
+        .iter()
+        .map(|path| normalized_path(path))
+        .filter(|path| path != &root && inside(path, &root))
+        .collect();
+    let candidates: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, source_path FROM capture_items WHERE project_id = ? AND project_version_id IS NOT ? AND (? OR project_version_id IS NULL)",
+    )
+    .bind(project_id)
+    .bind(version_id)
+    .bind(rebind)
+    .fetch_all(&mut *connection)
+    .await?;
+    let ids: Vec<String> = candidates
+        .into_iter()
+        .filter_map(|(id, path)| {
+            let path = normalized_path(&path);
+            (inside(&path, &root) && !nested_roots.iter().any(|nested| inside(&path, nested)))
+                .then_some(id)
+        })
+        .collect();
+    for batch in ids.chunks(500) {
+        let mut update = QueryBuilder::<Sqlite>::new("UPDATE capture_items SET project_version_id = ");
+        update
+            .push_bind(version_id)
+            .push(", updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ")
+            .push_bind(project_id)
+            .push(" AND id IN (");
+        let mut values = update.separated(", ");
+        for id in batch {
+            values.push_bind(id);
+        }
+        values.push_unseparated(")");
+        update.build().execute(&mut *connection).await?;
+    }
+    Ok(())
 }
 
 pub async fn set_installation_metrics_inclusion(
@@ -572,13 +634,13 @@ pub(crate) async fn session_version(
 }
 
 pub(crate) async fn resolve_capture_version(
-    pool: &SqlitePool,
+    connection: &mut SqliteConnection,
     project_id: &str,
     source_path: &str,
     session_version_id: Option<&str>,
 ) -> Result<Option<String>, AppError> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as("SELECT install_directory, project_version_id FROM project_version_installations WHERE project_id = ? AND status = 'present'")
-        .bind(project_id).fetch_all(pool).await?;
+        .bind(project_id).fetch_all(connection).await?;
     let path = normalized_path(source_path);
     let matches: Vec<_> = rows
         .iter()

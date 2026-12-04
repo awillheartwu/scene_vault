@@ -3,11 +3,14 @@ import { computed } from "vue";
 import { Camera, CircleAlert, FolderKanban, Layers, MoreHorizontal, Pencil, Play, Trash2 } from "@lucide/vue";
 import RenpyBadge from "@/components/capture/RenpyBadge.vue";
 import ProjectCoverImage from "@/components/project/ProjectCoverImage.vue";
+import ProjectExternalBindingBadge from "@/components/project/ProjectExternalBindingBadge.vue";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { ProjectArchiveUsage, ProjectOverviewSummary } from "@/lib/capture-api";
-import { archiveSpecSummary, archiveSpecTooltip, engineVersionList } from "@/lib/image-facts";
+import { engineVersionList } from "@/lib/image-facts";
+import { formatPlayDuration } from "@/lib/play-session-api";
+import { formatProjectActivity } from "@/lib/project-activity";
 import { projectArchivePresentation } from "@/lib/project-archive-usage";
 
 const props = defineProps<{
@@ -30,16 +33,10 @@ const coverCaptureId = computed(() =>
 );
 const archive = computed(() => projectArchivePresentation(props.project, props.archiveUsage));
 const archiveSize = computed(() => archive.value.totalSize.split(" "));
-const archiveSpec = computed(() => archiveSpecSummary(
-  props.project.archiveOutputSize,
-  props.project.archiveOutputFormat,
-  props.project.archiveOutputQuality,
-));
-const archiveSpecTitle = computed(() => archiveSpecTooltip(
-  props.project.archiveOutputSize,
-  props.project.archiveOutputFormat,
-  props.project.archiveOutputQuality,
-));
+const playtime = computed(() => {
+  const seconds = props.project.totalEffectivePlaySeconds;
+  return seconds == null ? null : formatPlayDuration(seconds);
+});
 const configWarning = computed(() => {
   const project = props.project;
   if (!project.sourceCount && !project.destinationConfigured) return "尚未配置目录";
@@ -54,12 +51,7 @@ const idleStatus = computed(() => {
     ? "全部已归档"
     : `已归档 ${project.completedCount} / ${project.captureCount}`;
 });
-const activity = computed(() => {
-  const date = new Date(props.project.lastActivityAt);
-  return Number.isNaN(date.getTime()) ? "尚无活动" : date.toLocaleString("zh-CN", {
-    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
-  });
-});
+const activity = computed(() => formatProjectActivity(props.project.lastActivityAt));
 </script>
 
 <template>
@@ -85,18 +77,27 @@ const activity = computed(() => {
           <div class="row-name">
             <button type="button" class="row-title" data-context-allow @click="emit('open')">
               <span class="sr-only">打开项目：</span>
-              <strong :title="project.name">{{ project.name }}</strong>
-              <RenpyBadge
-                v-if="project.engine === 'renpy'"
-                :versions="engineVersionList(project.engineVersions)"
-              />
-              <span
-                v-if="project.activeVersionLabel"
-                class="row-version-badge"
-                :title="`当前版本：${project.activeVersionLabel}`"
-              >
-                <Layers :size="11" aria-hidden="true" />
-                <span>{{ project.activeVersionLabel }}</span>
+              <span class="row-title-line">
+                <strong :title="project.name">{{ project.name }}</strong>
+                <ProjectExternalBindingBadge
+                  v-if="project.externalBindingSummary"
+                  class="row-version-badge"
+                  :summary="project.externalBindingSummary"
+                />
+              </span>
+              <span v-if="project.engine === 'renpy' || project.activeVersionLabel" class="row-title-badges">
+                <RenpyBadge
+                  v-if="project.engine === 'renpy'"
+                  :versions="engineVersionList(project.engineVersions)"
+                />
+                <span
+                  v-if="project.activeVersionLabel"
+                  class="row-version-badge"
+                  :title="`当前版本：${project.activeVersionLabel}`"
+                >
+                  <Layers :size="11" aria-hidden="true" />
+                  <span>{{ project.activeVersionLabel }}</span>
+                </span>
               </span>
             </button>
             <span v-if="project.description" class="row-description" :title="project.description">
@@ -138,8 +139,15 @@ const activity = computed(() => {
           </span>
         </div>
         <div class="row-meta">
-          <span class="row-spec" role="group" :title="archiveSpecTitle" :aria-label="archiveSpecTitle">
-            <span class="row-spec-prefix">新图：</span><strong>{{ archiveSpec }}</strong>
+          <span
+            class="row-playtime"
+            role="group"
+            :title="playtime ? '项目有效游玩时长，已扣除挂机' : '暂无游玩记录'"
+            :aria-label="playtime ? `有效游玩时长 ${playtime}` : '暂无游玩记录'"
+          >
+            <span class="row-playtime-label">已游玩</span>
+            <strong v-if="playtime" class="row-value">{{ playtime }}</strong>
+            <span v-else>—</span>
           </span>
           <span
             class="row-sessions row-secondary"
@@ -172,8 +180,8 @@ const activity = computed(() => {
           class="idle-status"
         >{{ idleStatus }}</span>
       </div>
-      <time class="row-activity" :datetime="project.lastActivityAt" :title="`最近活动：${project.lastActivityAt}`">
-        <span class="activity-label">最近活动</span>{{ activity }}
+      <time class="row-activity" :datetime="activity.datetime" :title="activity.title">
+        <span class="activity-label">最近活动</span>{{ activity.text }}
       </time>
       <div class="row-actions">
         <button
@@ -236,9 +244,11 @@ const activity = computed(() => {
 .row-identity { display: contents; }
 .row-cover { display: grid; grid-column: 1; grid-row: 1 / 4; width: 96px; aspect-ratio: 16 / 9; overflow: hidden; place-items: center; padding: 0; border: 1px solid var(--border); border-radius: 7px; background: var(--background); color: var(--home-muted, var(--muted-foreground)); }
 .row-name { grid-column: 2; grid-row: 1; min-width: 0; }
-.row-title { display: flex; width: 100%; min-width: 0; align-items: center; gap: 8px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; text-align: left; }
+.row-title { display: grid; width: 100%; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 3px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: inherit; text-align: left; }
 .row-cover:focus-visible, .row-title:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
-.row-title > strong { min-width: 0; overflow: hidden; font-size: 14px; font-weight: 650; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
+.row-title-line { display: flex; min-width: 0; align-items: flex-start; gap: 6px; }
+.row-title-line > strong { display: -webkit-box; min-width: 0; overflow: hidden; overflow-wrap: anywhere; font-size: 14px; font-weight: 650; line-height: 1.5; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.row-title-badges { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .row-title :deep(.renpy-badge) { min-height: 20px; padding: 1px 7px; font-size: 11.5px; }
 .row-description { display: block; overflow: hidden; color: var(--home-muted, var(--muted-foreground)); font-size: 12px; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
 .row-summary, .row-meta { display: flex; grid-column: 2; min-width: 0; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: 12px; font-variant-numeric: tabular-nums; line-height: 1.5; }
@@ -248,14 +258,14 @@ const activity = computed(() => {
 .row-count { flex-wrap: wrap; color: var(--home-count, var(--accent)); }
 .row-size { color: var(--home-size, var(--info)); white-space: nowrap; }
 .row-value { font-weight: 650; }
-.archive-label, .row-unit, .row-secondary, .row-spec-prefix { color: var(--home-muted, var(--muted-foreground)); }
+.archive-label, .row-unit, .row-secondary { color: var(--home-muted, var(--muted-foreground)); }
 .archive-loading, .archive-unconfigured { color: var(--home-muted, var(--muted-foreground)); }
 .archive-unavailable, .archive-missing, .archive-error { color: var(--home-danger, var(--destructive)); }
 .archive-partial { color: var(--home-warn, var(--warn)); }
 .row-count:not(.archive-ready) .archive-label { color: inherit; }
 .row-count:not(.archive-ready) .row-value, .size-unavailable { display: none; }
-.row-spec { min-width: 0; max-width: 100%; overflow: hidden; color: var(--home-spec, var(--muted-foreground)); text-overflow: ellipsis; white-space: nowrap; }
-.row-spec > strong { font-weight: 600; }
+.row-playtime { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px; color: var(--home-muted, var(--muted-foreground)); }
+.row-playtime > strong { color: var(--home-foreground, var(--foreground)); }
 .row-sessions { flex: none; white-space: nowrap; }
 .row-statuses { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; line-height: 1.5; }
 .task-status { display: inline-flex; align-items: center; gap: 5px; }
@@ -289,8 +299,8 @@ const activity = computed(() => {
   .size-unavailable { display: inline-flex; color: var(--home-muted, var(--muted-foreground)); }
   .row-sources { grid-column: 5; grid-row: 1; justify-content: flex-end; }
   .row-sessions { grid-column: 6; grid-row: 1; justify-content: flex-end; }
-  .row-inline-label, .row-spec-prefix, .activity-label { display: none; }
-  .row-spec { grid-column: 7; grid-row: 1; font-size: 12px; }
+  .row-inline-label, .row-playtime-label, .activity-label { display: none; }
+  .row-playtime { grid-column: 7; grid-row: 1; justify-content: flex-end; font-size: 12px; text-align: right; }
   .row-activity { grid-column: 8; grid-row: 1; }
   .row-actions { grid-column: 9; grid-row: 1; }
 }
@@ -332,7 +342,8 @@ const activity = computed(() => {
   line-height: 1.3;
   flex: none;
 }
-.row-version-badge > svg { flex: none; color: var(--accent); }
+.row-version-badge.project-external-binding-badge { width: 20px; height: 20px; padding: 0; }
+.row-version-badge > :deep(svg) { flex: none; color: var(--accent); }
 .row-version-badge > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) {
   .project-home-row, .icon-button { transition: none; }

@@ -43,6 +43,8 @@ const projects: ProjectOverviewSummary[] = [
   {
     projectId: "project-bad",
     name: "BAD",
+    totalEffectivePlaySeconds: null,
+    externalBindingSummary: null,
     description: "Main capture project",
     createdAt: "2026-08-05T08:00:00Z",
     sourceCount: 2,
@@ -67,6 +69,8 @@ const projects: ProjectOverviewSummary[] = [
   {
     projectId: "project-summer",
     name: "Summer Heat",
+    totalEffectivePlaySeconds: null,
+    externalBindingSummary: null,
     description: null,
     createdAt: "2026-08-06T08:00:00Z",
     sourceCount: 1,
@@ -91,6 +95,8 @@ const projects: ProjectOverviewSummary[] = [
   {
     projectId: "project-eternum",
     name: "Eternum",
+    totalEffectivePlaySeconds: null,
+    externalBindingSummary: null,
     description: null,
     createdAt: "2026-08-07T08:00:00Z",
     sourceCount: 0,

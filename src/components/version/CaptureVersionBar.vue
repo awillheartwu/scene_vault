@@ -168,8 +168,7 @@ defineExpose({ openDialog });
     aria-haspopup="dialog"
     @click="openDialog"
   >
-    <Layers :size="18" aria-hidden="true" />
-    <span v-if="activeVersionLabel" class="version-trigger-dot" aria-hidden="true" />
+    <Layers :size="18" :stroke-width="activeVersionLabel ? 2.5 : 2" aria-hidden="true" />
   </button>
 
   <Dialog v-model:open="dialogOpen">
@@ -274,24 +273,10 @@ defineExpose({ openDialog });
 </template>
 
 <style scoped>
-.version-trigger-btn {
-  position: relative;
-}
-
 .version-trigger-btn.active {
   border-color: color-mix(in srgb, var(--accent) 48%, var(--capture-border, var(--border)));
-  color: var(--accent);
-}
-
-.version-trigger-dot {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--card);
+  background: var(--sidebar-accent);
+  color: var(--sidebar-accent-foreground);
 }
 
 .sv-version-picker-dialog {

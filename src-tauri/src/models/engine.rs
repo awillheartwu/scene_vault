@@ -96,6 +96,8 @@ pub struct ProjectGameLaunchOption {
     pub engine_root: String,
     pub executable: String,
     pub game_name: String,
+    pub project_version_id: Option<String>,
+    pub version_label: Option<String>,
     /// Best guess for the main executable; alternatives stay selectable.
     pub recommended: bool,
 }
@@ -104,8 +106,6 @@ pub struct ProjectGameLaunchOption {
 #[serde(rename_all = "camelCase")]
 pub struct LaunchProjectGameInput {
     pub project_id: String,
-    #[serde(default)]
-    pub project_version_id: Option<String>,
     /// Which installation to launch; may be omitted only when exactly one
     /// game of the project has a launchable executable.
     #[serde(default)]

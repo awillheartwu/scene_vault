@@ -1423,7 +1423,7 @@ onBeforeUnmount(() => {
           <span class="character-main">
             <strong>{{ summary.name }}</strong>
             <span>
-              {{ summary.captureCount }} 张
+              <strong class="screenshot-count-value">{{ summary.captureCount }}</strong> 张
               <template v-if="summary.sampleCount"> · 样本 {{ summary.sampleCount }}</template>
               <template v-if="summary.degradedCount"> · 未识别 {{ summary.degradedCount }}</template>
               <template v-if="summary.lastCapturedAt">
@@ -1482,7 +1482,9 @@ onBeforeUnmount(() => {
                 <Pencil :size="14" />
               </button>
             </h2>
-            <span class="workbench-screenshot-count">{{ loading && !itemTotal ? "—" : itemTotal }} 张截图</span>
+            <span class="workbench-screenshot-count">
+              <strong class="screenshot-count-value">{{ loading && !itemTotal ? "—" : itemTotal }}</strong> 张截图
+            </span>
           </div>
           <div v-if="view === 'characters' && selectedCharacter" class="workbench-grid-actions">
             <button
@@ -1975,6 +1977,13 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.screenshot-count-value {
+  color: var(--accent);
+  font-size: 1.2em;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
 .character-search {
   display: flex;
   align-items: center;

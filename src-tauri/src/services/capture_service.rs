@@ -2565,8 +2565,10 @@ async fn register_eligible_path(
         return Ok(Some((item, false)));
     }
 
+    // Keep the version lookup and insert together when an installation is rebound.
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let project_version_id = project_version_service::resolve_capture_version(
-        pool,
+        &mut transaction,
         &session.project_id,
         &source_path,
         session.project_version_id.as_deref(),
@@ -2593,8 +2595,9 @@ async fn register_eligible_path(
     .bind(&content_hash)
     .bind(if recognition_deferred { 1 } else { 0 })
     .bind(session_id)
-    .execute(pool)
+    .execute(&mut *transaction)
     .await?;
+    transaction.commit().await?;
 
     let item = sqlx::query_as::<_, CaptureItem>(
         r#"

@@ -25,7 +25,7 @@ const emit = defineEmits<{
       <span class="numeric-heading">总大小</span>
       <span class="numeric-heading">来源</span>
       <span class="numeric-heading">会话</span>
-      <span>新图规格</span>
+      <span class="numeric-heading">游玩时长</span>
       <span>最近活动</span>
       <span class="actions-heading">操作</span>
     </div>
@@ -46,7 +46,7 @@ const emit = defineEmits<{
 
 <style scoped>
 .project-home-list {
-  --project-home-list-columns: minmax(228px, 1fr) 136px 96px 88px 56px 64px 152px 112px 114px;
+  --project-home-list-columns: minmax(320px, 1fr) 116px 82px 82px 42px 44px 132px 94px 114px;
   --project-home-list-gap: 10px;
   container: project-home-list / inline-size;
   width: 100%;

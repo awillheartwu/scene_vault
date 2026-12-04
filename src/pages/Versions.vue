@@ -8,11 +8,11 @@ import {
   FileSearch,
   FolderOpen,
   FolderPlus,
-  HardDrive,
   Images,
   Layers,
   Link2,
   Link2Off,
+  MessageSquare,
   Pencil,
   Plus,
   RefreshCw,
@@ -186,13 +186,9 @@ const unboundPresentInstallations = computed(() =>
   ),
 );
 
-const activeVersionLabel = computed(() => {
-  const id = overview.value?.activeVersionId;
-  if (!id) return "未指定";
-  return (
-    overview.value?.versions.find((entry) => entry.version.id === id)?.version.versionLabel ??
-    "未指定"
-  );
+const activeVersion = computed(() => {
+  const current = overview.value;
+  return current?.versions.find((entry) => entry.version.id === current.activeVersionId)?.version ?? null;
 });
 
 const versionList = computed<ProjectVersion[]>(() =>
@@ -764,19 +760,21 @@ onMounted(() => void initialize());
         <article class="metric-tile">
           <span class="metric-label"><Layers :size="14" />已记录版本</span>
           <strong class="metric-value">{{ overview.totalVersionCount }}</strong>
-          <span class="metric-sub">当前活跃：{{ activeVersionLabel }}</span>
+          <span class="metric-sub">当前活跃：{{ activeVersion?.versionLabel ?? "未指定" }}</span>
         </article>
         <article class="metric-tile">
-          <span class="metric-label"><Images :size="14" />已归档截图</span>
-          <strong class="metric-value">{{ overview.totalArchivedCaptureCount }}</strong>
-          <span class="metric-sub">
-            未归属版本：{{ overview.unassignedCaptureCount }} 张
+          <span class="metric-label"><Images :size="14" />归档截图</span>
+          <strong class="metric-value">{{ overview.totalArchivedCaptureCount.toLocaleString() }} 张</strong>
+          <span class="metric-sub" title="按已记录的归档文件规格统计">
+            已归档体积：{{ formatArchiveBytes(overview.totalArchivedBytes) }}
           </span>
         </article>
         <article class="metric-tile">
-          <span class="metric-label"><HardDrive :size="14" />归档记录体积</span>
-          <strong class="metric-value">{{ formatArchiveBytes(overview.totalArchivedBytes) }}</strong>
-          <span class="metric-sub">来自数据库已记录归档规格（零扫盘）</span>
+          <span class="metric-label"><MessageSquare :size="14" />对话块</span>
+          <strong class="metric-value">{{ activeVersion?.dialogueCount?.toLocaleString() ?? "—" }}</strong>
+          <span class="metric-sub" :title="activeVersion?.versionLabel">
+            {{ activeVersion ? `当前版本 · ${activeVersion.versionLabel}` : "未设当前版本" }}
+          </span>
         </article>
         <article class="metric-tile">
           <span class="metric-label"><Clock :size="14" />有效游玩时长</span>
@@ -806,8 +804,8 @@ onMounted(() => void initialize());
               <span class="version-pill muted">{{ overview.unassignedCaptureCount }} 张</span>
             </div>
             <div class="version-card-meta">
-              <span>已归档 {{ overview.unassignedArchivedCaptureCount }} 张</span>
-              <span>{{ formatArchiveBytes(overview.unassignedArchivedBytes) }}</span>
+              <span>已归档 <strong class="version-card-value">{{ overview.unassignedArchivedCaptureCount.toLocaleString() }}</strong> 张</span>
+              <strong class="version-card-value">{{ formatArchiveBytes(overview.unassignedArchivedBytes) }}</strong>
             </div>
           </button>
 
@@ -824,7 +822,7 @@ onMounted(() => void initialize());
             @click="selectVersion(entry.version.id)"
           >
             <div class="version-card-top">
-              <strong class="version-name">{{ entry.version.versionLabel }}</strong>
+              <strong class="version-name" :title="entry.version.versionLabel">{{ entry.version.versionLabel }}</strong>
               <div class="version-badges">
                 <span v-if="entry.version.isActive" class="version-pill active">当前</span>
                 <span v-if="entry.version.status === 'archived'" class="version-pill muted">
@@ -833,21 +831,31 @@ onMounted(() => void initialize());
               </div>
             </div>
             <div class="version-card-meta">
-              <span>{{ entry.archivedCaptureCount }} / {{ entry.totalCaptureCount }} 张已归档</span>
-              <span>{{ formatArchiveBytes(entry.archivedBytes) }}</span>
-            </div>
-            <div class="version-card-sub">
-              <span v-if="entry.totalEffectivePlaySeconds > 0 || entry.activePlaySessionId">
-                {{ entry.activePlaySessionId ? "计时中 · " : "" }}游玩 {{ formatPlayDurationShort(entry.totalEffectivePlaySeconds) }}
+              <span>
+                <strong class="version-card-value">
+                  {{ entry.archivedCaptureCount.toLocaleString() }} / {{ entry.totalCaptureCount.toLocaleString() }}
+                </strong> 张已归档
               </span>
-              <span v-if="entry.version.scriptVersion">
-                脚本 {{ entry.version.scriptVersion }}
+              <strong class="version-card-value">{{ formatArchiveBytes(entry.archivedBytes) }}</strong>
+            </div>
+            <div
+              v-if="entry.totalEffectivePlaySeconds > 0 || entry.activePlaySessionId || entry.version.dialogueCount !== null"
+              class="version-card-meta"
+            >
+              <span v-if="entry.totalEffectivePlaySeconds > 0 || entry.activePlaySessionId">
+                {{ entry.activePlaySessionId ? "计时中 · " : "" }}游玩
+                <strong class="version-card-value">{{ formatPlayDurationShort(entry.totalEffectivePlaySeconds) }}</strong>
               </span>
               <span v-if="entry.version.dialogueCount !== null">
-                {{ entry.version.dialogueCount.toLocaleString() }} 句对话
+                对话块 <strong class="version-card-value">{{ entry.version.dialogueCount.toLocaleString() }}</strong>
+              </span>
+            </div>
+            <div v-if="entry.version.scriptVersion || entry.presentInstallationCount > 0" class="version-card-sub">
+              <span v-if="entry.version.scriptVersion" class="version-card-script" :title="entry.version.scriptVersion">
+                脚本 <strong>{{ entry.version.scriptVersion }}</strong>
               </span>
               <span v-if="entry.presentInstallationCount > 0">
-                {{ entry.presentInstallationCount }} 份本机安装
+                <strong>{{ entry.presentInstallationCount }}</strong> 份本机安装
               </span>
             </div>
           </button>
@@ -1749,12 +1757,32 @@ onMounted(() => void initialize());
 .version-card-meta,
 .version-card-sub {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
   color: var(--muted-foreground);
   flex-wrap: wrap;
+}
+
+.version-card-value {
+  color: var(--primary);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.version-card-sub strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.version-card-script {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .version-pill {
