@@ -77,6 +77,7 @@ pub async fn start_session(
         pool,
         StartCaptureSessionInput {
             project_id: project_id.to_owned(),
+            project_version_id: None,
         },
     )
     .await

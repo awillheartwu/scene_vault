@@ -489,7 +489,6 @@
   .history-filters { display: flex; flex: none; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px 12px 0 0; background: var(--card); box-shadow: var(--inner-highlight); color: var(--muted-foreground); }
   .history-filters label { display: flex; align-items: center; gap: 7px; font-size: 11px; }
   .history-filters select { height: 32px; padding: 0 28px 0 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--background); color: var(--foreground); font-size: 11px; }
-  .history-filters > span { margin-left: auto; font-size: 11px; }
   .private-toggle { display: inline-flex; height: 32px; align-items: center; gap: 6px; padding: 0 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--background); color: var(--muted-foreground); font-size: 11px; cursor: pointer; transition: border-color 0.18s, color 0.18s, background-color 0.18s; }
   .private-toggle:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); color: var(--foreground); }
   .private-toggle.on { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--card)); color: var(--warn); }

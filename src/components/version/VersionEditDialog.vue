@@ -21,6 +21,7 @@ const props = defineProps<{
   open: boolean;
   projectId: string;
   version: ProjectVersion | null;
+  dialogueRepresentatives?: ProjectVersion[];
   prefill?: {
     versionLabel?: string | null;
     sourceDirectoryName?: string | null;
@@ -43,6 +44,7 @@ const dialogueCountText = ref("");
 const sourceDirectoryName = ref("");
 const status = ref<ProjectVersionStatus>("active");
 const setActive = ref(true);
+const replaceDialogueTotalVersionIds = ref<string[]>([]);
 const saving = ref(false);
 const errorMessage = ref("");
 
@@ -146,6 +148,7 @@ watch(
     suggestion.value = null;
     if (!open) return;
     errorMessage.value = "";
+    replaceDialogueTotalVersionIds.value = [];
     if (target) {
       versionLabel.value = target.versionLabel;
       labelSource.value = target.labelSource;
@@ -237,6 +240,7 @@ async function submit() {
         dialogueCountSource: parsedDialogue !== null ? "manual" : null,
         sourceDirectoryName: trimmedDir || null,
         setActive: setActive.value,
+        replaceDialogueTotalVersionIds: replaceDialogueTotalVersionIds.value,
       });
     }
     emit("saved", saved);
@@ -398,6 +402,20 @@ async function submit() {
           <span>创建后设为当前活跃版本（新会话默认归属此版本）</span>
         </label>
 
+        <details v-if="!isEdit && dialogueRepresentatives?.length" class="sv-replace-box">
+          <summary>用新版本替换参与合计的旧版本</summary>
+          <p class="sv-field-hint">勾选要替换的旧包。创建时将新包加入合计，保留旧版本记录。</p>
+          <div class="sv-replace-list">
+            <label v-for="old in dialogueRepresentatives" :key="old.id" class="sv-replace-item">
+              <input v-model="replaceDialogueTotalVersionIds" type="checkbox" :value="old.id" :disabled="saving" />
+              <span class="sv-replace-label">{{ old.versionLabel }}</span>
+              <span class="sv-replace-count">
+                {{ old.dialogueCount === null ? "尚未测量" : `${old.dialogueCount.toLocaleString()} 条` }}
+              </span>
+            </label>
+          </div>
+        </details>
+
         <div class="sv-dialog-actions">
           <button
             type="button"
@@ -409,7 +427,7 @@ async function submit() {
           </button>
           <button type="submit" class="primary-action" :disabled="saving">
             <LoaderCircle v-if="saving" :size="15" class="animate-spin" />
-            {{ isEdit ? "保存修改" : "创建版本" }}
+            {{ isEdit ? "保存修改" : replaceDialogueTotalVersionIds.length ? "创建并替换" : "创建版本" }}
           </button>
         </div>
       </form>
@@ -420,6 +438,58 @@ async function submit() {
 <style scoped>
 .sv-version-dialog {
   max-width: 540px;
+}
+
+.sv-replace-box {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--secondary) 55%, transparent);
+}
+
+.sv-replace-box summary {
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sv-replace-box[open] summary {
+  margin-bottom: 6px;
+}
+
+.sv-replace-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.sv-replace-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  border-radius: 8px;
+  background: var(--card);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.sv-replace-label {
+  overflow: hidden;
+  color: var(--foreground);
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sv-replace-count {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .sv-version-dialog-error {

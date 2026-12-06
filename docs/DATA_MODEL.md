@@ -172,9 +172,15 @@ library_roots ──< assets（路径归属；后续可增加显式 root_id）
 以下表随 `S1-1 ~ S2` 分阶段追加迁移落地，均保持完全离线可用并遵循开源通用命名：
 
 - **`project_versions`**：独立于本机安装目录的游戏发行版本。主键 `id` 为不可变 UUID v4（作为外部推送幂等键 `svVersionId`）；保存展示标签 `version_label`、比较键 `normalized_key`、识别来源 `label_source`、游戏脚本版本 `script_version`（**严禁与引擎 SDK 字段 `engine_version` 混用**）、原文对话块总数 `dialogue_count`（`NULL` 表示未知，与 `0` 严格区分）及来源 `dialogue_count_source`、单层目录名 `source_directory_name`、只读归档状态与顺序。
+- **`project_dialogue_totals` / `project_dialogue_total_versions`**（`0043`）：保存可选的项目合计和手选代表包 ID。版本页「对话块」卡片上的「配置合计」按钮打开配置。创建新版时可同时替换一个或多个代表包，保留所有旧版记录。移除安装关联保留已采集对话数，删除发行版记录需确认合计影响。缺测时显示已知小计，已选包涉及多个目标时按当前档案的作品分组。合计仅用于本地显示，连接器继续按发行版发送采集计数和累计有效秒数。
 - **`project_version_installations`**：关联项目、可空 `project_version_id`、本机安装路径与可选 `project_engine_integrations`；同一版本可挂多份安装，移除安装记录不影响版本、已归档截图、随记和计时。`capture_items.project_version_id` 与 `capture_sessions.project_version_id` 可空。首次为安装绑定版本时，自动补齐同一目录内已入库且未归属的截图。改绑到另一个版本时，该目录内已入库的截图随目录迁移。归属更新和安装绑定在同一事务提交，独立登记的子安装目录按自己的绑定归属。单版本归档大小由该版本截图关联的 `capture_image_facts` 聚合得出。
-- **`play_sessions`**：从应用启动游戏的游玩会话明细，启动时固化 `project_version_id`；保存起止时间、检查点时间、`raw_elapsed_seconds`、用户手动扣减的 `idle_deducted_seconds`、非负整数 `effective_seconds`、跟踪模式与状态（`running` / `completed` / `incomplete` / `manual`）。某版本权威总时长等于该版本有效会话 `effective_seconds` 的整数求和。
+- **`play_sessions`**：保存自动计时和手动补录的项目、版本、起止时间、检查点、原始时长
+  `raw_duration_seconds`、挂机扣减 `idle_deduction_seconds`、有效时长 `effective_duration_seconds`、
+  跟踪模式与状态（`running` / `completed` / `recovered`）。`started_at_known` 区分可用于
+  日期分析的开始时间与占位时间。旧手动补录缺少这个标记，迁移后统一归入日期未知，保留原有
+  时间戳和时长。项目和版本总时长继续计入日期未知的记录。
 - **`external_connector_profiles` / `project_external_bindings` / `version_external_syncs`**：按环境档案（`test` / `prod` / `custom`）隔离外部服务地址、系统凭据键（不存明文 PAT）、脱敏令牌前缀、作品绑定与按 `(project_version_id, profile_id)` 唯一的推送修订、冻结待发快照（含 `pushedAt`）、外部版本 ID 与已采纳修订。
+- **版本发送目标与送达状态**（`0044` / `0045`）：未发送版本可沿用项目默认，也可单独指定作品，远端版本 ID 可留空交由收件箱确认。首次发送前持久化目标、完整快照与未确认送达标记 `pending_delivery_uncertain`，未知结果按原字节重放。默认绑定修改只清理该档案下未发送且继承默认的远端版本选择。历史迁移通过快照恢复能确认的目标，无法确认且无快照可重放的版本保留原记录并暂停发送。同一档案内的已知远端版本 ID 及重定向会参与冲突检查。
 
 ## 设置
 

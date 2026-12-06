@@ -115,6 +115,7 @@ export interface ProjectVersionOverview {
   activePlaySessionId: string | null;
   versions: ProjectVersionSummary[];
   installations: ProjectVersionInstallationView[];
+  dialogueTotalVersionIds: string[] | null;
 }
 
 export interface BlockingCaptureSummary {
@@ -157,6 +158,7 @@ export interface CreateProjectVersionInput {
   sourceDirectoryName?: string | null;
   sortOrder?: number;
   setActive?: boolean;
+  replaceDialogueTotalVersionIds?: string[];
 }
 
 export interface UpdateProjectVersionInput {
@@ -237,6 +239,9 @@ export const versionApi = {
   createVersion: (input: CreateProjectVersionInput) =>
     invoke<ProjectVersion>("create_project_version", { input }),
 
+  setDialogueTotal: (projectId: string, versionIds: string[] | null) =>
+    invoke<void>("set_project_dialogue_total", { input: { projectId, versionIds } }),
+
   updateVersion: (input: UpdateProjectVersionInput) =>
     invoke<ProjectVersion>("update_project_version", { input }),
 
@@ -249,9 +254,10 @@ export const versionApi = {
     projectId: string,
     versionId: string,
     confirmDiscardUnsyncedNote = false,
+    confirmDialogueTotalChange = false,
   ) =>
     invoke<void>("delete_project_version", {
-      input: { projectId, versionId, confirmDiscardUnsyncedNote },
+      input: { projectId, versionId, confirmDiscardUnsyncedNote, confirmDialogueTotalChange },
     }),
 
   bindInstallation: (input: BindVersionInstallationInput) =>

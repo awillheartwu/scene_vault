@@ -24,6 +24,11 @@ export const router = createRouter({
       meta: { immersive: true },
     },
     {
+      path: "/activity",
+      component: () => import("@/pages/Activity.vue"),
+      meta: { immersive: true },
+    },
+    {
       path: "/workbench",
       component: () => import("@/pages/Workbench.vue"),
       meta: { immersive: true },

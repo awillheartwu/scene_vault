@@ -1,0 +1,234 @@
+import { flushPromises, mount, shallowMount } from "@vue/test-utils";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("vue-router", () => ({ useRouter: () => ({ push: vi.fn() }), useRoute: () => ({ query: {} }) }));
+vi.mock("@/lib/toast", () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }));
+vi.mock("@/composables/useProjectEngineBadges", () => ({ useProjectEngineBadges: () => ({ engineVersions: {}, refreshEngineBadges: vi.fn() }) }));
+vi.mock("@/lib/version-api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/version-api")>(),
+  versionApi: { createVersion: vi.fn(), getOverview: vi.fn(), setDialogueTotal: vi.fn(), deleteVersion: vi.fn() },
+}));
+vi.mock("@/lib/capture-api", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/capture-api")>(),
+  captureApi: { listProjects: vi.fn(), listSourceDirectories: vi.fn() },
+}));
+vi.mock("@/lib/external-connector-api", async (importOriginal) => {
+  const api = await importOriginal<typeof import("@/lib/external-connector-api")>();
+  return {
+    ...api,
+    externalConnectorApi: {
+      listProfiles: vi.fn(),
+      getProjectSyncOverview: vi.fn(),
+      previewVersionPush: vi.fn(),
+      pushVersion: vi.fn(),
+    },
+  };
+});
+
+import DialogueTotalDialog from "@/components/version/DialogueTotalDialog.vue";
+import ExternalSyncPanel from "@/components/version/ExternalSyncPanel.vue";
+import VersionEditDialog from "@/components/version/VersionEditDialog.vue";
+import Versions from "@/pages/Versions.vue";
+import { externalConnectorApi, externalVersionWork, type ProjectExternalSyncOverview, type VersionExternalSync } from "@/lib/external-connector-api";
+import { captureApi } from "@/lib/capture-api";
+import { versionApi, type ProjectVersion, type ProjectVersionOverview } from "@/lib/version-api";
+
+function version(id: string, versionLabel: string, dialogueCount: number | null): ProjectVersion {
+  return {
+    id, versionLabel, dialogueCount, projectId: "project", normalizedKey: "", labelSource: "manual",
+    scriptVersion: null, dialogueCountSource: dialogueCount === null ? null : "manual",
+    sourceDirectoryName: null, status: "archived", isActive: false, sortOrder: 0, createdAt: "", updatedAt: "",
+  };
+}
+
+function sync(id: string, overrides: Partial<VersionExternalSync> = {}): VersionExternalSync {
+  return {
+    id, projectId: "project", projectVersionId: id, profileId: "test", targetWorkId: null,
+    targetWorkTitle: null, targetWorkSlug: null, usesVersionWork: false, externalVersionId: null,
+    lastRedirectedFromVersionId: null, svRevision: 0, pendingSnapshotJson: null,
+    pendingContentFingerprint: null, pendingDeliveryUncertain: false, lastPushedRevision: null, lastAdoptedRevision: null,
+    lastPushStatus: null, lastHttpStatus: null, lastErrorCode: null, lastErrorMessage: null,
+    lastPushedAt: null, createdAt: "", updatedAt: "", ...overrides,
+  };
+}
+
+function overview(defaultWork: string, versions: VersionExternalSync[]): ProjectExternalSyncOverview {
+  return {
+    projectId: "project", profileId: "test", versions,
+    boundWork: {
+      id: "binding", projectId: "project", profileId: "test", externalWorkId: defaultWork,
+      externalWorkSlug: null, externalWorkTitle: defaultWork, editorialStatus: null, boundAt: "", updatedAt: "",
+    },
+  };
+}
+
+describe("手选对话数合计", () => {
+  it("版本页按需开启离线合计，删除代表包前说明合计影响", async () => {
+    const release = version("s3", "S3", 100);
+    let projectOverview: ProjectVersionOverview = {
+      projectId: "project", activeVersionId: "s3", totalVersionCount: 1, totalArchivedCaptureCount: 0,
+      totalArchivedBytes: 0, unassignedCaptureCount: 0, unassignedArchivedCaptureCount: 0,
+      unassignedArchivedBytes: 0, totalRawPlaySeconds: 0, totalIdleDeductionSeconds: 0,
+      totalEffectivePlaySeconds: 0, unassignedPlaySessionCount: 0, unassignedEffectivePlaySeconds: 0,
+      activePlaySessionId: null, installations: [], dialogueTotalVersionIds: null,
+      versions: [{
+        version: release, totalCaptureCount: 0, archivedCaptureCount: 0, personCaptureCount: 0,
+        sceneCaptureCount: 0, privateCaptureCount: 0, unclassifiedCaptureCount: 0, unarchivedCaptureCount: 0,
+        archivedBytes: 0, archivedBytesKnownCount: 0, installationCount: 0, presentInstallationCount: 0,
+        includedMetricsInstallationCount: 0, includedMetricsMeasuredCount: 0, hasNoteContent: false,
+        hasUnsyncedNote: false, noteRemotePath: null, playSessionCount: 0, totalRawPlaySeconds: 0,
+        totalIdleDeductionSeconds: 0, totalEffectivePlaySeconds: 0, activePlaySessionId: null,
+      }],
+    };
+    vi.mocked(captureApi.listProjects).mockResolvedValue([{
+      id: "project", name: "Offline", description: null, coverAssetId: null, coverCaptureItemId: null,
+      lastSourceDirectory: null, lastDestinationDirectory: null, destinationDirectory: null, createdAt: "", updatedAt: "",
+    }]);
+    vi.mocked(captureApi.listSourceDirectories).mockResolvedValue([]);
+    vi.mocked(versionApi.getOverview).mockImplementation(async () => projectOverview);
+    vi.mocked(versionApi.setDialogueTotal).mockImplementation(async (_, ids) => {
+      projectOverview = { ...projectOverview, dialogueTotalVersionIds: ids };
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const wrapper = shallowMount(Versions, {
+      global: { stubs: {
+        DialogueTotalDialog: false,
+        Dialog: { props: ["open"], template: '<div v-if="open"><slot /></div>' },
+        DialogContent: { template: "<div><slot /></div>" },
+      } },
+    });
+    try {
+      await flushPromises();
+      expect(wrapper.find(".metric-ratio-total").exists()).toBe(false);
+      expect(wrapper.find(".sv-dialogue-form").exists()).toBe(false);
+      await wrapper.get('[aria-label="配置对话数合计"]').trigger("click");
+      await wrapper.get('.sv-dialogue-form input[type="checkbox"]').setValue(true);
+      await wrapper.get(".sv-dialogue-form").trigger("submit");
+      await flushPromises();
+      expect(versionApi.setDialogueTotal).toHaveBeenCalledWith("project", ["s3"]);
+      expect(wrapper.get(".metric-value--ratio").text()).toMatch(/100\s*\/\s*100/);
+      const deleteButton = wrapper.get(".version-detail-actions .danger");
+      await deleteButton.trigger("click");
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("正在参与已选对话数合计"));
+      expect(versionApi.deleteVersion).not.toHaveBeenCalled();
+      await deleteButton.trigger("click");
+      await flushPromises();
+      expect(versionApi.deleteVersion).toHaveBeenCalledWith("project", "s3", false, true);
+    } finally {
+      wrapper.unmount();
+      confirm.mockRestore();
+    }
+  });
+
+  it("离线区分缺测和实测零，并列出当前发行包与已知小计", () => {
+    const zero = version("zero", "空包", 0);
+    const unknown = version("unknown", "旧包", null);
+    const wrapper = mount(DialogueTotalDialog, {
+      props: {
+        open: true,
+        versions: [zero, unknown],
+        currentVersion: zero,
+        selectedIds: ["zero", "unknown"],
+        works: {},
+        saving: false,
+      },
+      global: { stubs: { Dialog: { template: "<div><slot /></div>" }, DialogContent: { template: "<div><slot /></div>" } } },
+    });
+    expect(wrapper.text()).toContain("当前发行包 · 空包0 条");
+    expect(wrapper.text()).toContain("已知小计");
+    expect(wrapper.get('[aria-label="组成清单"]').text()).toContain("旧包");
+    expect(wrapper.get('[aria-label="组成清单"]').text()).toContain("尚未测量");
+    expect(wrapper.get('[role="status"]').text()).toContain("未测版本 · 旧包");
+    expect(wrapper.find('[aria-label="按目标作品小计"]').exists()).toBe(false);
+  });
+
+  it("按锁定目标、项目默认和版本例外解析作品并显示小计", async () => {
+    const releases = [version("s12", "S1+S2", 12000), version("s3", "S3", 8000), version("spin", "番外篇", 3500)];
+    const binding = overview("WORK-A", []).boundWork;
+    const works = {
+      s12: externalVersionWork(sync("s12", { svRevision: 1, lastPushedRevision: 1, targetWorkId: "WORK-A" }), binding)!,
+      s3: externalVersionWork(null, binding)!,
+      spin: externalVersionWork(sync("spin", { usesVersionWork: true, targetWorkId: "WORK-B" }), binding)!,
+    };
+    const wrapper = mount(DialogueTotalDialog, {
+      props: {
+        open: true,
+        versions: releases,
+        currentVersion: releases[1]!,
+        selectedIds: releases.map((item) => item.id),
+        works,
+        saving: false,
+      },
+      global: { stubs: { Dialog: { template: "<div><slot /></div>" }, DialogContent: { template: "<div><slot /></div>" } } },
+    });
+    const groups = wrapper.get('[aria-label="按目标作品小计"]');
+    expect(groups.text()).toContain(`WORK-A${(20000).toLocaleString()} 条`);
+    expect(groups.text()).toContain(`WORK-B${(3500).toLocaleString()} 条`);
+    expect(wrapper.text()).toContain(`已选合计${(23500).toLocaleString()} 条`);
+    const withUnknown = [...releases, version("unknown", "未关联旧包", null)];
+    await wrapper.setProps({ open: false });
+    await wrapper.setProps({ open: true, versions: withUnknown, selectedIds: withUnknown.map((item) => item.id) });
+    expect(groups.text()).toContain("未绑定作品");
+    expect(wrapper.text()).toContain("已知小计");
+  });
+
+  it("普通版本创建维持原流程，勾选多个旧包后一次提交替换", async () => {
+    const dialogStubs = { Dialog: { template: "<div><slot /></div>" }, DialogContent: { template: "<div><slot /></div>" } };
+    const wrapper = mount(VersionEditDialog, {
+      props: { open: true, projectId: "project", version: null },
+      global: { stubs: { ...dialogStubs, DialogTitle: true, DialogDescription: true } },
+    });
+    expect(wrapper.find("details").exists()).toBe(false);
+    expect(wrapper.get('[type="submit"]').text()).toBe("创建版本");
+    const old = [version("s1", "S1", 10), version("s2", "S2", 20)];
+    await wrapper.setProps({ dialogueRepresentatives: old });
+    await wrapper.get('input[placeholder^="例如 v0.18"]').setValue("S1+S2");
+    for (const checkbox of wrapper.get("details").findAll('input[type="checkbox"]')) await checkbox.setValue(true);
+    vi.mocked(versionApi.createVersion).mockResolvedValue(version("s12", "S1+S2", 30));
+    expect(wrapper.get('[type="submit"]').text()).toBe("创建并替换");
+    await wrapper.get("form").trigger("submit");
+    await flushPromises();
+    expect(versionApi.createVersion).toHaveBeenCalledWith(expect.objectContaining({
+      versionLabel: "S1+S2", replaceDialogueTotalVersionIds: ["s1", "s2"],
+    }));
+  });
+});
+
+describe("版本推送目标", () => {
+  it("预览给出完整路径，待发状态锁定选择并仅允许重放", async () => {
+    const api = vi.mocked(externalConnectorApi);
+    api.listProfiles.mockResolvedValue([{
+      id: "test", name: "Test", environmentLabel: "test", baseUrl: "https://test.invalid",
+      tokenPrefix: null, enabled: true, isDefault: true, lastHealthStatus: null, lastHealthProtocolVersion: null,
+      lastHealthMessage: null, lastHealthCheckedAt: null, createdAt: "", updatedAt: "", hasSecret: true,
+    }]);
+    api.getProjectSyncOverview.mockResolvedValue(overview("WORK-A", [sync("sequel", {
+      targetWorkId: "WORK-B", targetWorkTitle: "续作示例", usesVersionWork: true,
+      externalVersionId: "remote-sequel", svRevision: 1, pendingSnapshotJson: "{}", pendingDeliveryUncertain: true, lastPushStatus: "pending",
+    })]));
+    api.previewVersionPush.mockResolvedValue({
+      svVersionId: "sequel", localVersionLabel: "续作 v1", targetWorkTitle: "续作示例", usesVersionWork: true,
+      payload: { workId: "WORK-B", versionId: "remote-sequel", dialogueCount: 3500 },
+      sanitizationWarnings: [], contentFingerprint: "fixture", isReplay: true, nextRevision: 1, willCreateDraftWork: false,
+    });
+    const wrapper = mount(ExternalSyncPanel, {
+      attachTo: document.body,
+      props: { projectId: "project", projectVersionId: "sequel", projectName: "Game", versionLabel: "续作 v1" },
+    });
+    try {
+      await flushPromises();
+      await wrapper.findAll("button").find((button) => button.text() === "脱敏预览")!.trigger("click");
+      await flushPromises();
+      expect(wrapper.get('[aria-label="推送目标路径"]').text()).toMatch(/续作 v1 → 续作示例\s*（WORK-B） → remote-sequel · 版本单独指定/);
+      expect(wrapper.text()).not.toContain("强制新修订重推");
+      expect(wrapper.text()).toContain("原样重放待发快照");
+      await wrapper.get('[aria-label="配置版本推送目标"]').trigger("click");
+      await flushPromises();
+      const dialog = document.body.querySelector('[role="dialog"]')!;
+      expect(dialog.querySelector("select")?.disabled).toBe(true);
+      expect(dialog.textContent).toContain("目标已锁定");
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});

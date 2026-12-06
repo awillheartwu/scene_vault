@@ -101,6 +101,7 @@ import {
 import { toast } from "@/lib/toast";
 import CaptureEngineChips from "@/components/capture/CaptureEngineChips.vue";
 import { archiveFormatLabel, archiveSizeLabel } from "@/lib/image-facts";
+import { CURRENT_PROJECT_KEY, syncCurrentProject } from "@/lib/current-project";
 
 const { isWideLayout, isUltraWideLayout } = useAdaptiveLayout();
 
@@ -125,6 +126,7 @@ const engineOnline = computed(
     runtime.value?.engineStatus === "configured" || runtime.value?.engineStatus === "sidecar",
 );
 const projectId = ref("");
+syncCurrentProject(projectId, projects);
 const activeVersionId = ref<string | null>(null);
 const activeVersionLabel = ref<string | null>(null);
 const versionLabelsById = ref<Record<string, string>>({});
@@ -923,7 +925,7 @@ async function initialize() {
     const nextProjects = await captureApi.listProjects();
     if (!isActive()) return;
     projects.value = nextProjects;
-    const savedProject = localStorage.getItem("scene-vault.capture.project");
+    const savedProject = localStorage.getItem(CURRENT_PROJECT_KEY);
     projectId.value = projects.value.some((project) => project.id === savedProject)
       ? savedProject!
       : projects.value[0]?.id ?? "";
@@ -961,7 +963,6 @@ async function loadProject() {
     deferredImportCount.value = 0;
   }
   if (!current) return;
-  localStorage.setItem("scene-vault.capture.project", current);
   const [nextCharacters, nextSessions, nextSources] = await Promise.all([
     captureApi.listCharacters(current),
     captureApi.listSessions(current),
@@ -1268,7 +1269,8 @@ async function chooseDestination() {
 }
 
 async function startSession() {
-  if (!projectId.value) {
+  const id = projectId.value;
+  if (!id) {
     toast.error("请先选择项目。");
     return;
   }
@@ -1280,15 +1282,19 @@ async function startSession() {
     toast.error("请先配置归档目录。");
     return;
   }
+  const name = projects.value.find((project) => project.id === id)?.name;
+  const message = name ? `已开始监听「${name}」` : "已开始监听";
   await runBusy(async () => {
-    const result = await captureApi.startSession(projectId.value, activeVersionId.value);
-    sessions.value.unshift(result.session);
-    items.value = [];
-    deferredImportCount.value = 0;
+    const result = await captureApi.startSession(id, activeVersionId.value);
+    if (projectId.value === id) {
+      sessions.value.unshift(result.session);
+      items.value = [];
+      deferredImportCount.value = 0;
+    }
     if (result.stoppedProjects.length > 0) {
-      toast.info(`已开始监听，并自动停止了 ${result.stoppedProjects.join("、")} 的监听`);
+      toast.info(`${message}，并自动停止了 ${result.stoppedProjects.join("、")} 的监听`);
     } else {
-      toast.success("已开始监听");
+      toast.success(message);
     }
   });
 }
@@ -1379,11 +1385,15 @@ function onItemDeleted() {
 }
 
 async function stopSession() {
-  if (!activeSession.value) return;
+  const session = activeSession.value;
+  if (!session) return;
+  const name = projects.value.find((project) => project.id === session.projectId)?.name;
   await runBusy(async () => {
-    const ended = await captureApi.endSession(activeSession.value!.id);
-    sessions.value = sessions.value.map((session) => (session.id === ended.id ? ended : session));
-    toast.success("已停止监听");
+    const ended = await captureApi.endSession(session.id);
+    if (projectId.value === session.projectId) {
+      sessions.value = sessions.value.map((entry) => (entry.id === ended.id ? ended : entry));
+    }
+    toast.success(name ? `已停止监听「${name}」` : "已停止监听");
   });
 }
 

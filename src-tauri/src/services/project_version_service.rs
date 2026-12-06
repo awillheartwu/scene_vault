@@ -10,7 +10,8 @@ use crate::{
 };
 
 use super::{
-    capture_service, install_metrics_service, log_service, renpy_bridge_service, version_label,
+    capture_service, external_connector_service, install_metrics_service, log_service,
+    renpy_bridge_service, version_label,
 };
 
 async fn require_project(
@@ -70,6 +71,44 @@ fn validate_fields(
     Ok(())
 }
 
+async fn dialogue_total_version_ids(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+) -> Result<Option<Vec<String>>, AppError> {
+    let rows: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT v.project_version_id FROM project_dialogue_totals t LEFT JOIN project_dialogue_total_versions v ON v.project_id = t.project_id WHERE t.project_id = ? ORDER BY v.project_version_id",
+    )
+    .bind(project_id)
+    .fetch_all(connection)
+    .await?;
+    Ok((!rows.is_empty()).then(|| rows.into_iter().flatten().collect()))
+}
+
+pub async fn set_dialogue_total(
+    pool: &SqlitePool,
+    input: SetProjectDialogueTotalInput,
+) -> Result<(), AppError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    require_project(&mut tx, &input.project_id).await?;
+    sqlx::query("DELETE FROM project_dialogue_totals WHERE project_id = ?")
+        .bind(&input.project_id)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(ids) = input.version_ids {
+        sqlx::query("INSERT INTO project_dialogue_totals (project_id) VALUES (?)")
+            .bind(&input.project_id)
+            .execute(&mut *tx)
+            .await?;
+        for id in ids.into_iter().collect::<HashSet<_>>() {
+            require_version(&mut tx, &input.project_id, &id).await?;
+            sqlx::query("INSERT INTO project_dialogue_total_versions (project_id, project_version_id) VALUES (?, ?)")
+                .bind(&input.project_id).bind(id).execute(&mut *tx).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn create_version(
     pool: &SqlitePool,
     input: CreateProjectVersionInput,
@@ -89,12 +128,29 @@ pub async fn create_version(
     if input.set_active {
         clear_active(&mut transaction, &input.project_id).await?;
     }
-    let version = sqlx::query_as(
+    let version: ProjectVersion = sqlx::query_as(
         "INSERT INTO project_versions (id, project_id, version_label, normalized_key, label_source, script_version, dialogue_count, dialogue_count_source, source_directory_name, sort_order, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     ).bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(label).bind(version_label::normalize_version_identity(label))
         .bind(source).bind(input.script_version).bind(input.dialogue_count).bind(input.dialogue_count_source)
         .bind(input.source_directory_name).bind(input.sort_order).bind(input.set_active)
         .fetch_one(&mut *transaction).await?;
+    if !input.replace_dialogue_total_version_ids.is_empty() {
+        for old_id in input
+            .replace_dialogue_total_version_ids
+            .into_iter()
+            .collect::<HashSet<_>>()
+        {
+            let deleted = sqlx::query("DELETE FROM project_dialogue_total_versions WHERE project_id = ? AND project_version_id = ?")
+                .bind(&input.project_id).bind(old_id).execute(&mut *transaction).await?;
+            if deleted.rows_affected() == 0 {
+                return Err(AppError::Validation(
+                    "合计中的代表包已变化，请刷新后重新选择".into(),
+                ));
+            }
+        }
+        sqlx::query("INSERT INTO project_dialogue_total_versions (project_id, project_version_id) VALUES (?, ?)")
+            .bind(&input.project_id).bind(&version.id).execute(&mut *transaction).await?;
+    }
     transaction.commit().await?;
     Ok(version)
 }
@@ -202,6 +258,15 @@ pub async fn delete_version(
     }
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_version(&mut transaction, &input.project_id, &input.version_id).await?;
+    if !input.confirm_dialogue_total_change
+        && dialogue_total_version_ids(&mut transaction, &input.project_id)
+            .await?
+            .is_some_and(|ids| ids.contains(&input.version_id))
+    {
+        return Err(AppError::Validation(
+            "此版本正在参与已选对话数合计，请确认合计影响后再删除".into(),
+        ));
+    }
     let note: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT content, status, remote_path FROM project_notes WHERE project_id = ? AND project_version_id = ?",
     ).bind(&input.project_id).bind(&input.version_id).fetch_optional(&mut *transaction).await?;
@@ -223,6 +288,11 @@ pub async fn delete_version(
             }
         }
     }
+    external_connector_service::protect_unconfirmed_version_send(
+        &mut transaction,
+        &input.version_id,
+    )
+    .await?;
     sqlx::query("DELETE FROM project_versions WHERE project_id = ? AND id = ?")
         .bind(input.project_id)
         .bind(input.version_id)
@@ -447,7 +517,11 @@ pub async fn bind_installation(
         }
     }
     install_metrics_service::backfill_version(&mut transaction, &row).await?;
-    if let Some(version_id) = row.project_version_id.as_deref().filter(|_| version_changed) {
+    if let Some(version_id) = row
+        .project_version_id
+        .as_deref()
+        .filter(|_| version_changed)
+    {
         assign_installation_captures(
             &mut transaction,
             &row.project_id,
@@ -531,7 +605,8 @@ async fn assign_installation_captures(
         })
         .collect();
     for batch in ids.chunks(500) {
-        let mut update = QueryBuilder::<Sqlite>::new("UPDATE capture_items SET project_version_id = ");
+        let mut update =
+            QueryBuilder::<Sqlite>::new("UPDATE capture_items SET project_version_id = ");
         update
             .push_bind(version_id)
             .push(", updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ")
@@ -745,6 +820,8 @@ pub async fn get_overview(
     .bind(project_id)
     .fetch_all(pool)
     .await?;
+    let dialogue_total_version_ids =
+        dialogue_total_version_ids(&mut *pool.acquire().await?, project_id).await?;
     let installations: Vec<ProjectVersionInstallation> = sqlx::query_as(
         "SELECT * FROM project_version_installations WHERE project_id = ? ORDER BY created_at, id",
     )
@@ -907,6 +984,7 @@ pub async fn get_overview(
         unassigned_archived_bytes: unassigned.bytes,
         versions: summaries,
         installations: views,
+        dialogue_total_version_ids,
     })
 }
 
@@ -1224,9 +1302,9 @@ pub async fn remove_installation(
         }
     }
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let installation: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET status = 'removed', removed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), engine_integration_id = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *")
-        .bind(&input.project_id).bind(&input.installation_id).fetch_one(&mut *transaction).await?;
-    install_metrics_service::backfill_version(&mut transaction, &installation).await?;
+    let installation =
+        mark_installation_removed(&mut transaction, &input.project_id, &input.installation_id)
+            .await?;
     let mut removed_source_directories = Vec::new();
     if input.remove_capture_source {
         let install_root_norm = normalized_path(&installation.install_directory);
@@ -1257,4 +1335,123 @@ pub async fn remove_installation(
         kept_bridge_files,
         removed_source_directories,
     })
+}
+
+async fn mark_installation_removed(
+    connection: &mut SqliteConnection,
+    project_id: &str,
+    installation_id: &str,
+) -> Result<ProjectVersionInstallation, AppError> {
+    // Removing a local installation record never wipes or shrinks metrics already collected on the release version.
+    let installation: ProjectVersionInstallation = sqlx::query_as("UPDATE project_version_installations SET status = 'removed', removed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), engine_integration_id = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE project_id = ? AND id = ? RETURNING *")
+        .bind(project_id).bind(installation_id).fetch_one(&mut *connection).await?;
+    if let Some(version_id) = &installation.project_version_id {
+        let dialogue_count_unknown: bool = sqlx::query_scalar(
+            "SELECT dialogue_count IS NULL FROM project_versions WHERE project_id = ? AND id = ?",
+        )
+        .bind(project_id)
+        .bind(version_id)
+        .fetch_one(&mut *connection)
+        .await?;
+        if dialogue_count_unknown {
+            install_metrics_service::backfill_version(connection, &installation).await?;
+        }
+    }
+    Ok(installation)
+}
+
+#[cfg(test)]
+mod dialogue_total_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_selection_replacement_and_deletion_use_stable_versions() {
+        let pool = crate::db::test_pool().await;
+        sqlx::query(
+            "INSERT INTO projects (id, name) VALUES ('project', 'Game'), ('other', 'Other')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO project_versions (id, project_id, version_label, dialogue_count, dialogue_count_source) VALUES ('a', 'project', 'S1', 30, 'bridge'), ('b', 'project', 'S2', 0, 'manual'), ('unknown', 'project', 'S3', NULL, NULL), ('foreign', 'other', 'S4', 5, 'manual')")
+            .execute(&pool).await.unwrap();
+        let overview = get_overview(&pool, "project").await.unwrap();
+        assert!(overview.dialogue_total_version_ids.is_none());
+
+        let configure = |ids: &[&str]| SetProjectDialogueTotalInput {
+            project_id: "project".into(),
+            version_ids: Some(ids.iter().map(|id| (*id).into()).collect()),
+        };
+        set_dialogue_total(&pool, configure(&["a", "b", "unknown", "a"]))
+            .await
+            .unwrap();
+        assert!(set_dialogue_total(&pool, configure(&["foreign"]))
+            .await
+            .is_err());
+        sqlx::query("INSERT INTO project_version_installations (id, project_id, project_version_id, install_directory, directory_name, metrics_inclusion, detected_dialogue_count, detected_dialogue_source) VALUES ('i1', 'project', 'a', 'first', 'first', 'included', 10, 'bridge'), ('i2', 'project', 'a', 'second', 'second', 'included', 20, 'bridge')")
+            .execute(&pool).await.unwrap();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        mark_installation_removed(&mut tx, "project", "i1")
+            .await
+            .unwrap();
+        mark_installation_removed(&mut tx, "project", "i2")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let overview = get_overview(&pool, "project").await.unwrap();
+        assert_eq!(
+            overview.dialogue_total_version_ids.unwrap(),
+            ["a", "b", "unknown"]
+        );
+        for (id, count) in [("a", Some(30)), ("b", Some(0)), ("unknown", None)] {
+            assert_eq!(
+                overview
+                    .versions
+                    .iter()
+                    .find(|row| row.version.id == id)
+                    .unwrap()
+                    .version
+                    .dialogue_count,
+                count
+            );
+        }
+
+        let create = |ids: &[&str]| CreateProjectVersionInput {
+            project_id: "project".into(),
+            version_label: "S1 + S2".into(),
+            label_source: None,
+            script_version: None,
+            dialogue_count: Some(32),
+            dialogue_count_source: Some("manual".into()),
+            source_directory_name: None,
+            sort_order: 0,
+            set_active: false,
+            replace_dialogue_total_version_ids: ids.iter().map(|id| (*id).into()).collect(),
+        };
+        assert!(create_version(&pool, create(&["a", "foreign"]))
+            .await
+            .is_err());
+        let replacement = create_version(&pool, create(&["a", "b"])).await.unwrap();
+        let overview = get_overview(&pool, "project").await.unwrap();
+        assert_eq!(overview.versions.len(), 4);
+        assert_eq!(
+            overview.dialogue_total_version_ids.unwrap(),
+            [replacement.id.as_str(), "unknown"]
+        );
+
+        let delete = |confirmed| DeleteProjectVersionInput {
+            project_id: "project".into(),
+            version_id: replacement.id.clone(),
+            confirm_discard_unsynced_note: false,
+            confirm_dialogue_total_change: confirmed,
+        };
+        assert!(delete_version(&pool, delete(false))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("参与已选对话数合计"));
+        delete_version(&pool, delete(true)).await.unwrap();
+        let overview = get_overview(&pool, "project").await.unwrap();
+        assert_eq!(overview.dialogue_total_version_ids.unwrap(), ["unknown"]);
+    }
 }

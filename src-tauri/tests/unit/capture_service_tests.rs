@@ -65,6 +65,7 @@ async fn session_with_source(
         pool,
         StartCaptureSessionInput {
             project_id: project_id.to_owned(),
+            project_version_id: None,
         },
     )
     .await
@@ -159,6 +160,7 @@ async fn start_session_auto_ends_active_sessions_of_other_projects() {
         &pool,
         StartCaptureSessionInput {
             project_id: project_b.id.clone(),
+            project_version_id: None,
         },
     )
     .await
@@ -235,6 +237,8 @@ async fn history_hides_private_captures_by_default() {
         &pool,
         ListCaptureHistoryInput {
             project_id: project.id.clone(),
+            project_version_id: None,
+            unassigned_version_only: None,
             session_id: None,
             character_id: None,
             status: None,
@@ -253,6 +257,8 @@ async fn history_hides_private_captures_by_default() {
         &pool,
         ListCaptureHistoryInput {
             project_id: project.id,
+            project_version_id: None,
+            unassigned_version_only: None,
             session_id: None,
             character_id: None,
             status: None,
@@ -291,6 +297,8 @@ async fn history_paginates_with_offset_and_reports_total() {
         &pool,
         ListCaptureHistoryInput {
             project_id: project.id.clone(),
+            project_version_id: None,
+            unassigned_version_only: None,
             session_id: None,
             character_id: None,
             status: None,
@@ -308,6 +316,8 @@ async fn history_paginates_with_offset_and_reports_total() {
         &pool,
         ListCaptureHistoryInput {
             project_id: project.id,
+            project_version_id: None,
+            unassigned_version_only: None,
             session_id: None,
             character_id: None,
             status: None,
@@ -414,6 +424,8 @@ async fn runs_session_label_and_processing_state_transitions() {
         &pool,
         ListCaptureHistoryInput {
             project_id: project.id,
+            project_version_id: None,
+            unassigned_version_only: None,
             session_id: None,
             character_id: None,
             status: Some("archive_pending".to_owned()),
@@ -2509,6 +2521,7 @@ async fn imports_baselined_images_from_a_chinese_named_directory() {
         &pool,
         StartCaptureSessionInput {
             project_id: project.id,
+            project_version_id: None,
         },
     )
     .await
@@ -2584,6 +2597,7 @@ async fn recent_items_surface_awaiting_label_captures_from_ended_sessions() {
         &pool,
         StartCaptureSessionInput {
             project_id: project.id.clone(),
+            project_version_id: None,
         },
     )
     .await

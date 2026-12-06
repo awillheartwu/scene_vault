@@ -242,7 +242,7 @@ fn http_failure(status: Option<u16>, code: Option<&str>) -> (String, String, Str
         match code {
             "SV_STALE_REVISION" => "远端已有更新的修订，请核对后强制生成新修订再推送",
             "SV_REVISION_CONFLICT" => "此修订号与远端内容冲突；请明确选择强制生成新修订后重试",
-            "SV_BINDING_CONFLICT" => "远端作品或版本绑定冲突，请核对并重新绑定",
+            "SV_BINDING_CONFLICT" => "远端作品或版本绑定冲突，请核对推送目标与远端记录",
             "SV_AMBIGUOUS_WORK" => "远端作品匹配不唯一，请明确绑定作品后重试",
             "SV_WORK_NOT_FOUND" => {
                 "远端未找到匹配作品，可调整关键词重试、核对绑定，或先以「新游草稿」推送"
@@ -251,6 +251,7 @@ fn http_failure(status: Option<u16>, code: Option<&str>) -> (String, String, Str
                 Some(401) => "访问令牌无效或已过期，请更新令牌后重试",
                 Some(409) => "远端数据冲突，请核对绑定与修订后重试",
                 Some(429) => "连接器请求过于频繁，请稍后重试",
+                Some(408) => "连接器请求超时，待发快照已保留，请原样重放",
                 Some(404) => "连接器接口或目标不存在，请核对地址与绑定",
                 Some(400) => "连接器拒绝请求参数，请核对协议与推送预览",
                 Some(300..=399) => "连接器返回了重定向；为保护令牌未跟随，请核对连接器地址",
@@ -445,10 +446,97 @@ async fn sync_row(
 
 async fn ensure_sync(
     connection: &mut SqliteConnection,
-    input: &PushExternalVersionInput,
+    project_id: &str,
+    version_id: &str,
+    profile_id: &str,
 ) -> Result<(), AppError> {
     sqlx::query("INSERT INTO version_external_syncs (id, project_id, project_version_id, profile_id) VALUES (?, ?, ?, ?) ON CONFLICT(project_version_id, profile_id) DO NOTHING")
-        .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&input.project_version_id).bind(&input.profile_id).execute(connection).await?;
+        .bind(Uuid::new_v4().to_string()).bind(project_id).bind(version_id).bind(profile_id).execute(connection).await?;
+    Ok(())
+}
+
+fn target_locked(row: &VersionExternalSync) -> bool {
+    row.last_pushed_revision.is_some()
+        || row.last_adopted_revision.is_some()
+        || uncertain_pending(row)
+}
+
+async fn require_editable_target(
+    connection: &mut SqliteConnection,
+    version_id: &str,
+    profile_id: &str,
+) -> Result<(), AppError> {
+    if sync_row(connection, version_id, profile_id)
+        .await?
+        .as_ref()
+        .is_some_and(target_locked)
+    {
+        return Err(validation(
+            "该发行版已在此连接器环境发送过，目标已锁定。结果未知时请原样重放待发快照",
+        ));
+    }
+    Ok(())
+}
+
+async fn check_version_collision(
+    connection: &mut SqliteConnection,
+    profile_id: &str,
+    version_id: &str,
+    external_version_id: Option<&str>,
+) -> Result<(), AppError> {
+    let Some(external_version_id) = external_version_id else {
+        return Ok(());
+    };
+    let source: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.name, v.version_label FROM version_external_syncs s JOIN project_versions v ON v.id = s.project_version_id JOIN projects p ON p.id = v.project_id WHERE s.profile_id = ? AND s.project_version_id != ? AND (s.external_version_id = ? OR s.last_redirected_from_version_id = ?) LIMIT 1",
+    ).bind(profile_id).bind(version_id).bind(external_version_id).bind(external_version_id).fetch_optional(connection).await?;
+    if let Some((project, version)) = source {
+        return Err(AppError::Conflict(format!("远端版本「{external_version_id}」已由「{project} / {version}」绑定，已阻止覆盖累计时长。同一发行版的英文包和汉化包可关联到一个本地版本的多个安装目录。")));
+    }
+    Ok(())
+}
+
+pub async fn set_external_version_target(
+    pool: &SqlitePool,
+    input: SetExternalVersionTargetInput,
+) -> Result<(), AppError> {
+    let _guard = OPERATIONS.lock().await;
+    profile(pool, &input.profile_id).await?;
+    let work_id = optional_identifier(input.external_work_id.as_deref())?;
+    let work_slug = optional_identifier(input.external_work_slug.as_deref())?;
+    let external_version_id = optional_identifier(input.external_version_id.as_deref())?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    require_version(&mut tx, &input.project_id, &input.project_version_id).await?;
+    require_editable_target(&mut tx, &input.project_version_id, &input.profile_id).await?;
+    if work_id.is_none() && external_version_id.is_some() {
+        let bound = binding(&mut tx, &input.project_id, &input.profile_id)
+            .await?
+            .ok_or_else(|| validation("请先选择目标作品，再指定远端版本"))?;
+        if input.expected_project_default_work_id.as_deref()
+            != Some(bound.external_work_id.as_str())
+        {
+            return Err(validation("项目默认作品已变化，请刷新后重新核对目标版本"));
+        }
+    }
+    check_version_collision(
+        &mut tx,
+        &input.profile_id,
+        &input.project_version_id,
+        external_version_id.as_deref(),
+    )
+    .await?;
+    ensure_sync(
+        &mut tx,
+        &input.project_id,
+        &input.project_version_id,
+        &input.profile_id,
+    )
+    .await?;
+    sqlx::query("UPDATE version_external_syncs SET target_work_id = ?, target_work_slug = ?, target_work_title = ?, uses_version_work = ?, external_version_id = ?, last_error_code = NULL, last_error_message = NULL, updated_at = ? WHERE project_version_id = ? AND profile_id = ?")
+        .bind(&work_id).bind(work_slug.filter(|_| work_id.is_some()))
+        .bind(trimmed(input.external_work_title.as_deref()).filter(|_| work_id.is_some()))
+        .bind(work_id.is_some()).bind(external_version_id).bind(now()).bind(&input.project_version_id).bind(&input.profile_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -471,14 +559,34 @@ pub async fn get_project_external_sync_overview(
     })
 }
 
-async fn invalidate_bindings(
+async fn clear_unsent_default_versions(
     connection: &mut SqliteConnection,
     project_id: &str,
     profile_id: &str,
 ) -> Result<(), AppError> {
-    // Retain monotonic revision history even when a user changes the work binding.
-    sqlx::query("UPDATE version_external_syncs SET external_version_id = NULL, last_redirected_from_version_id = NULL, pending_snapshot_json = NULL, pending_content_fingerprint = NULL, last_push_status = NULL, last_http_status = NULL, last_error_code = NULL, last_error_message = NULL, updated_at = ? WHERE project_id = ? AND profile_id = ?")
-        .bind(now()).bind(project_id).bind(profile_id).execute(connection).await?;
+    sqlx::query(
+        r#"
+        UPDATE version_external_syncs
+        SET external_version_id = NULL,
+            target_work_id = NULL,
+            target_work_slug = NULL,
+            target_work_title = NULL,
+            last_error_code = NULL,
+            last_error_message = NULL,
+            updated_at = ?
+        WHERE project_id = ? AND profile_id = ?
+          AND uses_version_work = 0
+          AND last_pushed_revision IS NULL
+          AND last_adopted_revision IS NULL
+          AND pending_delivery_uncertain = 0
+          AND (external_version_id IS NOT NULL OR target_work_id IS NOT NULL)
+        "#,
+    )
+    .bind(now())
+    .bind(project_id)
+    .bind(profile_id)
+    .execute(connection)
+    .await?;
     Ok(())
 }
 
@@ -498,19 +606,28 @@ pub async fn bind_project_external_work(
     require_project(&mut tx, &input.project_id).await?;
     if let Some(id) = input.project_version_id.as_deref() {
         require_version(&mut tx, &input.project_id, id).await?;
+        require_editable_target(&mut tx, id, &input.profile_id).await?;
+        if sync_row(&mut tx, id, &input.profile_id)
+            .await?
+            .is_some_and(|row| row.uses_version_work)
+        {
+            return Err(validation("该版本已单独指定作品，请在版本目标设置中修改"));
+        }
     }
     let old = binding(&mut tx, &input.project_id, &input.profile_id).await?;
     if old
         .as_ref()
         .is_none_or(|old| old.external_work_id != work_id)
     {
-        invalidate_bindings(&mut tx, &input.project_id, &input.profile_id).await?;
+        clear_unsent_default_versions(&mut tx, &input.project_id, &input.profile_id).await?;
     }
     let result = sqlx::query_as("INSERT INTO project_external_bindings (id, project_id, profile_id, external_work_id, external_work_slug, external_work_title, editorial_status) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, profile_id) DO UPDATE SET external_work_id = excluded.external_work_id, external_work_slug = excluded.external_work_slug, external_work_title = excluded.external_work_title, editorial_status = excluded.editorial_status, bound_at = ?, updated_at = ? RETURNING *")
         .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&input.profile_id).bind(work_id).bind(slug).bind(trimmed(input.external_work_title.as_deref())).bind(trimmed(input.editorial_status.as_deref())).bind(now()).bind(now()).fetch_one(&mut *tx).await?;
     if let Some(id) = input.project_version_id.as_deref() {
-        sqlx::query("INSERT INTO version_external_syncs (id, project_id, project_version_id, profile_id, external_version_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_version_id, profile_id) DO UPDATE SET external_version_id = excluded.external_version_id, pending_snapshot_json = NULL, pending_content_fingerprint = NULL, last_redirected_from_version_id = NULL, last_push_status = NULL, last_http_status = NULL, last_error_code = NULL, last_error_message = NULL, updated_at = ?")
-            .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(id).bind(&input.profile_id).bind(version_id).bind(now()).execute(&mut *tx).await?;
+        check_version_collision(&mut tx, &input.profile_id, id, version_id.as_deref()).await?;
+        ensure_sync(&mut tx, &input.project_id, id, &input.profile_id).await?;
+        sqlx::query("UPDATE version_external_syncs SET external_version_id = ?, last_error_code = NULL, last_error_message = NULL, updated_at = ? WHERE project_version_id = ? AND profile_id = ?")
+            .bind(version_id).bind(now()).bind(id).bind(&input.profile_id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(result)
@@ -525,7 +642,7 @@ pub async fn unbind_project_external_work(
     profile(pool, profile_id).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_project(&mut tx, project_id).await?;
-    invalidate_bindings(&mut tx, project_id, profile_id).await?;
+    clear_unsent_default_versions(&mut tx, project_id, profile_id).await?;
     sqlx::query("DELETE FROM project_external_bindings WHERE project_id = ? AND profile_id = ?")
         .bind(project_id)
         .bind(profile_id)
@@ -576,19 +693,36 @@ fn content_fingerprint(payload: &ExternalVersionPayload) -> Result<String, AppEr
 struct Prepared {
     preview: ExternalVersionPushPreview,
     raw_json: String,
-    work_title: String,
 }
 
 fn uncertain_pending(row: &VersionExternalSync) -> bool {
-    row.pending_snapshot_json.is_some()
-        && row.sv_revision >= 1
-        && row
-            .last_pushed_revision
-            .is_none_or(|pushed| pushed < row.sv_revision)
-        && matches!(row.last_push_status.as_deref(), Some("pending" | "error"))
-        && row
-            .last_http_status
-            .is_none_or(|code| code >= 500 || code == 200)
+    row.pending_delivery_uncertain
+}
+
+pub(super) async fn protect_unconfirmed_version_send(
+    connection: &mut SqliteConnection,
+    version_id: &str,
+) -> Result<(), AppError> {
+    let has_uncertain_delivery: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM version_external_syncs WHERE project_version_id = ? AND pending_delivery_uncertain = 1)",
+    )
+    .bind(version_id)
+    .fetch_one(connection)
+    .await?;
+    if has_uncertain_delivery {
+        return Err(validation(
+            "该发行版另有发送结果未确认的快照，请原样重放并核实结果后再删除",
+        ));
+    }
+    Ok(())
+}
+
+fn must_replay(row: &VersionExternalSync) -> bool {
+    // A legacy snapshot can recover a missing target if it belongs to the accepted revision.
+    uncertain_pending(row)
+        || (row.last_pushed_revision == Some(row.sv_revision)
+            && row.target_work_id.is_none()
+            && row.pending_snapshot_json.is_some())
 }
 
 // Reconcile before opening the snapshot transaction; retries use their frozen body.
@@ -604,7 +738,7 @@ async fn reconcile_push_note(
     .bind(&input.profile_id)
     .fetch_optional(pool)
     .await?;
-    if !input.force_new_revision && sync.as_ref().is_some_and(uncertain_pending) {
+    if sync.as_ref().is_some_and(must_replay) {
         return Ok(Vec::new());
     }
     install_metrics_service::repair_incomplete_version_metrics_if_needed(
@@ -673,60 +807,114 @@ async fn prepare(
     let version = require_version(connection, &input.project_id, &input.project_version_id).await?;
     let bound_work = binding(connection, &input.project_id, &input.profile_id).await?;
     let sync = sync_row(connection, &input.project_version_id, &input.profile_id).await?;
-    if !input.force_new_revision {
-        if let Some(row) = sync.as_ref().filter(|row| uncertain_pending(row)) {
-            let raw_json = row.pending_snapshot_json.clone().ok_or_else(json_error)?;
-            let frozen: ExternalVersionPayload = from_json(&raw_json)?;
-            let fingerprint = content_fingerprint(&frozen)?;
-            if frozen.sv_revision != row.sv_revision
-                || row.pending_content_fingerprint.as_deref() != Some(fingerprint.as_str())
-            {
-                return Err(validation("本地待发快照修订号不一致，请强制生成新修订"));
+    let uses_version_work = sync.as_ref().is_some_and(|row| row.uses_version_work);
+    if let Some(row) = &sync {
+        match row.last_error_code.as_deref() {
+            Some("EXTERNAL_VERSION_COLLISION") if row.last_http_status == Some(200) => {
+                return Err(AppError::Conflict(
+                    row.last_error_message
+                        .clone()
+                        .unwrap_or_else(|| "远端已收件，但返回的远端版本已绑定到另一发行版".into()),
+                ));
             }
-            validate_frozen_privacy(&frozen)?;
-            let work_title = frozen
-                .create_draft_work
-                .as_ref()
-                .map(|work| work.title_cn.clone())
-                .or_else(|| {
-                    bound_work
-                        .as_ref()
-                        .and_then(|work| work.external_work_title.clone())
-                })
-                .unwrap_or(project_name);
-            let warning = format!("正在重放上次未确认结果的冻结待发快照（修订 #{}）；如需放弃并按当前数据生成新修订请点击「强制新修订重推」", row.sv_revision);
-            return Ok(Prepared {
-                preview: ExternalVersionPushPreview {
-                    sv_version_id,
-                    will_create_draft_work: frozen.create_draft_work.is_some(),
-                    payload: from_json(&raw_json)?,
-                    sanitization_warnings: vec![warning],
-                    content_fingerprint: fingerprint,
-                    is_replay: true,
-                    next_revision: row.sv_revision,
-                    bound_work,
-                },
-                raw_json,
-                work_title,
-            });
+            Some("SV_BINDING_CONFLICT") if target_locked(row) => {
+                return Err(AppError::Conflict(
+                    "远端报告历史目标绑定冲突。已保留原目标及修订记录，请先核实远端收件箱或已采纳记录"
+                        .into(),
+                ));
+            }
+            _ => {}
         }
     }
-    let mut warnings = Vec::new();
-    let mut title = bound_work
-        .as_ref()
-        .and_then(|work| work.external_work_title.clone())
-        .unwrap_or_else(|| project_name.clone());
-    let (work_id, work_slug, create_draft_work) = if let Some(work) = &bound_work {
-        if let Some(existing) = &work.external_work_title {
-            title = existing.clone();
+    if let Some(row) = sync.as_ref().filter(|row| must_replay(row)) {
+        if input.force_new_revision {
+            return Err(validation(
+                "上次发送的目标或结果尚未确认，请先原样重放待发快照",
+            ));
         }
+        let raw_json = row.pending_snapshot_json.clone().ok_or_else(json_error)?;
+        let frozen: ExternalVersionPayload = from_json(&raw_json)?;
+        let fingerprint = content_fingerprint(&frozen)?;
+        if frozen.sv_revision != row.sv_revision
+            || row.pending_content_fingerprint.as_deref() != Some(fingerprint.as_str())
+            || (row.target_work_id.is_some() && frozen.work_id != row.target_work_id)
+            || (frozen.work_id.is_none() && frozen.create_draft_work.is_none())
+        {
+            return Err(validation("本地待发快照的修订号或目标不一致，已停止发送"));
+        }
+        validate_frozen_privacy(&frozen)?;
+        if row.external_version_id != frozen.version_id {
+            check_version_collision(
+                connection,
+                &input.profile_id,
+                &input.project_version_id,
+                row.external_version_id.as_deref(),
+            )
+            .await?;
+        }
+        check_version_collision(
+            connection,
+            &input.profile_id,
+            &input.project_version_id,
+            frozen.version_id.as_deref(),
+        )
+        .await?;
+        let title = frozen
+            .create_draft_work
+            .as_ref()
+            .map(|draft| draft.title_cn.clone())
+            .or_else(|| row.target_work_title.clone())
+            .or_else(|| frozen.work_id.clone())
+            .ok_or_else(json_error)?;
+        let warning = format!(
+            "将原样重放冻结待发快照（修订 #{}），确认原目标及发送结果后才能生成新修订",
+            row.sv_revision
+        );
+        return Ok(Prepared {
+            preview: ExternalVersionPushPreview {
+                sv_version_id,
+                will_create_draft_work: frozen.create_draft_work.is_some(),
+                payload: from_json(&raw_json)?,
+                sanitization_warnings: vec![warning],
+                content_fingerprint: fingerprint,
+                is_replay: true,
+                next_revision: row.sv_revision,
+                local_version_label: version.version_label,
+                target_work_title: title,
+                uses_version_work,
+            },
+            raw_json,
+        });
+    }
+    let mut warnings = Vec::new();
+    let (work_id, work_slug, title, create_draft_work) = if let Some(row) = sync
+        .as_ref()
+        .filter(|row| row.uses_version_work || target_locked(row))
+    {
+        let id = row.target_work_id.as_deref().ok_or_else(|| {
+            validation(
+                "无法从历史记录确认已发送版本的原目标，已保留该版本并停止发送。请核实原收件记录",
+            )
+        })?;
+        (
+            Some(identifier(id)?),
+            optional_identifier(row.target_work_slug.as_deref())?,
+            row.target_work_title
+                .clone()
+                .unwrap_or_else(|| id.to_owned()),
+            None,
+        )
+    } else if let Some(work) = &bound_work {
         (
             Some(identifier(&work.external_work_id)?),
             optional_identifier(work.external_work_slug.as_deref())?,
+            work.external_work_title
+                .clone()
+                .unwrap_or_else(|| work.external_work_id.clone()),
             None,
         )
     } else if input.allow_create_draft_work {
-        title = sanitize_outbound_notes(
+        let title = sanitize_outbound_notes(
             input
                 .draft_title_cn
                 .as_deref()
@@ -746,8 +934,9 @@ async fn prepare(
         (
             None,
             None,
+            title.clone(),
             Some(ExternalDraftWork {
-                title_cn: title.clone(),
+                title_cn: title,
                 title_original: original,
                 engine: (renpy > 0).then(|| "RENPY".into()),
             }),
@@ -801,13 +990,13 @@ async fn prepare(
     };
     let fingerprint = content_fingerprint(&payload)?;
     let revision = sync.as_ref().map_or(0, |row| row.sv_revision);
-    let uncertain = sync.as_ref().is_some_and(uncertain_pending);
     let exact_fingerprint_match = sync.as_ref().is_some_and(|row| {
         row.pending_snapshot_json.is_some()
+            && row.last_pushed_revision == Some(row.sv_revision)
             && row.pending_content_fingerprint.as_deref() == Some(fingerprint.as_str())
             && row.sv_revision >= 1
     });
-    let replay = !input.force_new_revision && (uncertain || exact_fingerprint_match);
+    let replay = !input.force_new_revision && exact_fingerprint_match;
     let next_revision = if replay {
         revision
     } else {
@@ -833,14 +1022,18 @@ async fn prepare(
         fingerprint.as_str()
     };
     if frozen.sv_revision != next_revision || frozen_fingerprint != expected_fingerprint {
-        return Err(validation("本地待发快照修订号不一致，请强制生成新修订"));
+        return Err(validation("本地待发快照修订号不一致，已停止发送"));
     }
     if replay {
         validate_frozen_privacy(&frozen)?;
     }
-    if replay && uncertain && frozen_fingerprint != fingerprint {
-        warnings.push(format!("存在上次未确认结果的待发快照（修订 #{}），默认原样重放以确保幂等；如需推送最新本地改动请点击「强制新修订重推」", next_revision));
-    }
+    check_version_collision(
+        connection,
+        &input.profile_id,
+        &input.project_version_id,
+        frozen.version_id.as_deref(),
+    )
+    .await?;
     let preview = ExternalVersionPushPreview {
         sv_version_id,
         payload: from_json(&raw_json)?,
@@ -849,14 +1042,16 @@ async fn prepare(
         is_replay: replay,
         next_revision,
         will_create_draft_work: frozen.create_draft_work.is_some(),
-        bound_work,
+        local_version_label: version.version_label,
+        target_work_title: title,
+        uses_version_work,
     };
-    Ok(Prepared {
-        preview,
-        raw_json,
-        work_title: title,
-    })
+    Ok(Prepared { preview, raw_json })
 }
+
+#[cfg(test)]
+#[path = "external_connector_service/tests.rs"]
+mod tests;
 
 pub async fn preview_external_version_push(
     pool: &SqlitePool,
@@ -876,15 +1071,18 @@ pub async fn preview_external_version_push(
 async fn record_failure(
     pool: &SqlitePool,
     input: &PushExternalVersionInput,
-    revision: i64,
+    preview: &ExternalVersionPushPreview,
     status: Option<u16>,
     code: Option<&str>,
     message_override: Option<&str>,
 ) -> Result<AppError, AppError> {
     let (state, code, message) = http_failure(status, code);
     let message = message_override.unwrap_or(&message);
-    sqlx::query("UPDATE version_external_syncs SET last_push_status = ?, last_http_status = ?, last_error_code = ?, last_error_message = ?, updated_at = ? WHERE project_version_id = ? AND profile_id = ? AND sv_revision = ?")
-        .bind(&state).bind(status.map(i64::from)).bind(code).bind(message).bind(now()).bind(&input.project_version_id).bind(&input.profile_id).bind(revision).execute(pool).await?;
+    // A rejection on replay cannot resolve whether an earlier attempt was received.
+    let delivery_uncertain = preview.is_replay
+        || !status.is_some_and(|status| (300..500).contains(&status) && status != 408);
+    sqlx::query("UPDATE version_external_syncs SET pending_delivery_uncertain = ?, last_push_status = ?, last_http_status = ?, last_error_code = ?, last_error_message = ?, updated_at = ? WHERE project_version_id = ? AND profile_id = ? AND sv_revision = ?")
+        .bind(delivery_uncertain).bind(&state).bind(status.map(i64::from)).bind(code).bind(message).bind(now()).bind(&input.project_version_id).bind(&input.profile_id).bind(preview.next_revision).execute(pool).await?;
     Ok(if state == "conflict" {
         AppError::Conflict(message.into())
     } else {
@@ -959,49 +1157,85 @@ pub async fn push_external_version(
     let profile = profile(pool, &input.profile_id).await?;
     validate_base_url(&profile.base_url)?;
     let secret = token(app, &profile)?;
+    send_version(pool, app, &input, &profile.base_url, &secret).await
+}
+
+async fn send_version(
+    pool: &SqlitePool,
+    app: Option<&AppHandle>,
+    input: &PushExternalVersionInput,
+    base_url: &str,
+    secret: &str,
+) -> Result<ExternalVersionPushResult, AppError> {
     let client = client()?;
-    let warnings = reconcile_push_note(pool, app, &input).await?;
+    reconcile_push_note(pool, app, input).await?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     require_version(&mut tx, &input.project_id, &input.project_version_id).await?;
-    ensure_sync(&mut tx, &input).await?;
-    let mut prepared = prepare(&mut tx, &input).await?;
-    prepared.preview.sanitization_warnings.extend(warnings);
-    if !prepared.preview.is_replay {
-        let mut payload: ExternalVersionPayload = from_json(&prepared.raw_json)?;
-        payload.pushed_at = now();
-        prepared.raw_json = serde_json::to_string(&payload).map_err(|_| json_error())?;
+    ensure_sync(
+        &mut tx,
+        &input.project_id,
+        &input.project_version_id,
+        &input.profile_id,
+    )
+    .await?;
+    let mut prepared = prepare(&mut tx, input).await?;
+    if input
+        .expected_content_fingerprint
+        .as_ref()
+        .is_some_and(|expected| expected != &prepared.preview.content_fingerprint)
+    {
+        return Err(validation("推送目标或内容已变化，请重新预览后发送"));
     }
-    sqlx::query("UPDATE version_external_syncs SET sv_revision = ?, pending_snapshot_json = ?, pending_content_fingerprint = ?, last_push_status = 'pending', last_http_status = NULL, last_error_code = NULL, last_error_message = NULL, updated_at = ? WHERE project_version_id = ? AND profile_id = ?")
-        .bind(prepared.preview.next_revision).bind(&prepared.raw_json).bind(&prepared.preview.content_fingerprint).bind(now()).bind(&input.project_version_id).bind(&input.profile_id).execute(&mut *tx).await?;
+    let mut frozen: ExternalVersionPayload = from_json(&prepared.raw_json)?;
+    if !prepared.preview.is_replay {
+        frozen.pushed_at = now();
+        prepared.raw_json = serde_json::to_string(&frozen).map_err(|_| json_error())?;
+    }
+    if prepared.preview.is_replay {
+        sqlx::query("UPDATE version_external_syncs SET target_work_id = COALESCE(target_work_id, ?), target_work_slug = COALESCE(target_work_slug, ?), target_work_title = COALESCE(target_work_title, ?), sv_revision = ?, pending_snapshot_json = ?, pending_content_fingerprint = ?, pending_delivery_uncertain = 1, last_push_status = 'pending', last_http_status = NULL, last_error_code = NULL, last_error_message = NULL, updated_at = ? WHERE project_version_id = ? AND profile_id = ?")
+            .bind(&frozen.work_id).bind(&frozen.work_slug).bind(&prepared.preview.target_work_title)
+            .bind(prepared.preview.next_revision).bind(&prepared.raw_json).bind(&prepared.preview.content_fingerprint).bind(now()).bind(&input.project_version_id).bind(&input.profile_id).execute(&mut *tx).await?;
+    } else {
+        sqlx::query("UPDATE version_external_syncs SET target_work_id = ?, target_work_slug = ?, target_work_title = ?, sv_revision = ?, pending_snapshot_json = ?, pending_content_fingerprint = ?, pending_delivery_uncertain = 1, last_push_status = 'pending', last_http_status = NULL, last_error_code = NULL, last_error_message = NULL, updated_at = ? WHERE project_version_id = ? AND profile_id = ?")
+            .bind(&frozen.work_id).bind(&frozen.work_slug).bind(&prepared.preview.target_work_title)
+            .bind(prepared.preview.next_revision).bind(&prepared.raw_json).bind(&prepared.preview.content_fingerprint).bind(now()).bind(&input.project_version_id).bind(&input.profile_id).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     let revision = prepared.preview.next_revision;
-    let frozen: ExternalVersionPayload = from_json(&prepared.raw_json)?;
     let request = client
         .put(format!(
             "{}/integrations/sv/playthroughs/{}",
-            profile.base_url, prepared.preview.sv_version_id
+            base_url, prepared.preview.sv_version_id
         ))
-        .bearer_auth(&secret)
+        .bearer_auth(secret)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(prepared.raw_json);
     let response = match request.send().await {
         Ok(response) => response,
-        Err(_) => return Err(record_failure(pool, &input, revision, None, None, None).await?),
+        Err(_) => {
+            return Err(record_failure(pool, input, &prepared.preview, None, None, None).await?)
+        }
     };
     let status = response.status().as_u16();
     if status != 200 {
-        let code = response_code(response, &secret).await;
-        return Err(
-            record_failure(pool, &input, revision, Some(status), code.as_deref(), None).await?,
-        );
+        let code = response_code(response, secret).await;
+        return Err(record_failure(
+            pool,
+            input,
+            &prepared.preview,
+            Some(status),
+            code.as_deref(),
+            None,
+        )
+        .await?);
     }
     let result: ExternalVersionPushResult = match response.json().await {
         Ok(result) => result,
         Err(_) => {
             return Err(record_failure(
                 pool,
-                &input,
-                revision,
+                input,
+                &prepared.preview,
                 Some(200),
                 None,
                 Some("连接器成功响应格式不符合协议；待发快照已保留，可重试"),
@@ -1020,8 +1254,8 @@ pub async fn push_external_version(
     {
         return Err(record_failure(
             pool,
-            &input,
-            revision,
+            input,
+            &prepared.preview,
             Some(200),
             None,
             Some("连接器响应的版本标识、修订号或字段不符合协议；待发快照已保留"),
@@ -1029,10 +1263,79 @@ pub async fn push_external_version(
         .await?);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("INSERT INTO project_external_bindings (id, project_id, profile_id, external_work_id, external_work_slug, external_work_title) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, profile_id) DO UPDATE SET external_work_id = excluded.external_work_id, external_work_slug = excluded.external_work_slug, external_work_title = COALESCE(project_external_bindings.external_work_title, excluded.external_work_title), updated_at = ?")
-        .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&input.profile_id).bind(&result.work_id).bind(&result.work_slug).bind(&prepared.work_title).bind(now()).execute(&mut *tx).await?;
-    sqlx::query("UPDATE version_external_syncs SET external_version_id = COALESCE(?, external_version_id), last_redirected_from_version_id = ?, last_pushed_revision = ?, last_adopted_revision = ?, last_push_status = ?, last_http_status = 200, last_pushed_at = ?, last_error_code = NULL, last_error_message = NULL, updated_at = ? WHERE project_version_id = ? AND profile_id = ? AND sv_revision = ?")
-        .bind(&result.version_history_id).bind(&result.redirected_from_version_id).bind(result.sv_revision).bind(result.adopted_revision).bind(&result.status).bind(now()).bind(now()).bind(&input.project_version_id).bind(&input.profile_id).bind(revision).execute(&mut *tx).await?;
+    let mut collision = None;
+    let mut version_history_id = result.version_history_id.as_deref();
+    let mut redirected_from_version_id = result.redirected_from_version_id.as_deref();
+    for remote_version_id in [&mut version_history_id, &mut redirected_from_version_id] {
+        match check_version_collision(
+            &mut tx,
+            &input.profile_id,
+            &input.project_version_id,
+            *remote_version_id,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(AppError::Conflict(message)) => {
+                *remote_version_id = None;
+                collision.get_or_insert_with(|| format!("远端已收件。{message}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    // Keep the accepted receipt even when the remote IDs cannot be applied locally.
+    let (mapped_version_id, error_code) = if collision.is_some() {
+        (None, Some("EXTERNAL_VERSION_COLLISION"))
+    } else {
+        (version_history_id, None)
+    };
+    let updated = sqlx::query(
+        r#"
+        UPDATE version_external_syncs
+        SET target_work_id = ?,
+            target_work_slug = COALESCE(?, target_work_slug),
+            external_version_id = COALESCE(?, external_version_id),
+            last_redirected_from_version_id = COALESCE(?, last_redirected_from_version_id),
+            last_pushed_revision = ?,
+            last_adopted_revision = COALESCE(?, last_adopted_revision),
+            last_push_status = ?,
+            last_http_status = 200,
+            last_pushed_at = ?,
+            pending_delivery_uncertain = 0,
+            last_error_code = ?,
+            last_error_message = ?,
+            updated_at = ?
+        WHERE project_version_id = ? AND profile_id = ? AND sv_revision = ?
+        "#,
+    )
+    .bind(&result.work_id)
+    .bind(&result.work_slug)
+    .bind(mapped_version_id)
+    .bind(redirected_from_version_id)
+    .bind(result.sv_revision)
+    .bind(result.adopted_revision)
+    .bind(&result.status)
+    .bind(now())
+    .bind(error_code)
+    .bind(&collision)
+    .bind(now())
+    .bind(&input.project_version_id)
+    .bind(&input.profile_id)
+    .bind(revision)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(validation(
+            "推送已被远端接收，本地版本记录已不存在，请核实远端收件箱",
+        ));
+    }
+    if frozen.create_draft_work.is_some() && !prepared.preview.uses_version_work {
+        sqlx::query("INSERT INTO project_external_bindings (id, project_id, profile_id, external_work_id, external_work_slug, external_work_title) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, profile_id) DO NOTHING")
+            .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&input.profile_id).bind(&result.work_id).bind(&result.work_slug).bind(&prepared.preview.target_work_title).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
+    if let Some(message) = collision {
+        return Err(AppError::Conflict(message));
+    }
     Ok(result)
 }

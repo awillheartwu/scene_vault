@@ -6,16 +6,21 @@ export interface ToastItem {
   id: number;
   type: ToastType;
   message: string;
+  createdAt: number;
 }
 
-const state = reactive<{ toasts: ToastItem[] }>({ toasts: [] });
+const state = reactive<{ toasts: ToastItem[]; recent: ToastItem[] }>({ toasts: [], recent: [] });
 let nextId = 1;
 
 const DEFAULT_DURATION = 5000;
+const HISTORY_LIMIT = 50;
 
 function push(type: ToastType, message: string, duration = DEFAULT_DURATION): number {
   const id = nextId++;
-  state.toasts.push({ id, type, message });
+  const item = { id, type, message, createdAt: Date.now() };
+  state.toasts.push(item);
+  state.recent.unshift(item);
+  if (state.recent.length > HISTORY_LIMIT) state.recent.pop();
   if (duration > 0) {
     window.setTimeout(() => dismiss(id), duration);
   }

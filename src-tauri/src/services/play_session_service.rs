@@ -18,6 +18,10 @@ use super::{install_metrics_service, log_service, project_version_service};
 #[path = "play_session_process.rs"]
 mod process;
 
+#[path = "play_session_activity.rs"]
+mod activity;
+pub use activity::get_activity;
+
 const AUTO_IDLE_THRESHOLD_SECS: u64 = 300;
 
 static TRACKERS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
@@ -69,6 +73,42 @@ pub async fn list_sessions(
         .bind(input.limit.unwrap_or(200).clamp(1, 500)).fetch_all(pool).await?)
 }
 
+pub async fn list_history(
+    pool: &SqlitePool,
+    input: ListPlayHistoryInput,
+) -> Result<PlayHistoryPage, AppError> {
+    let mut snapshot = pool.begin().await?;
+    let total = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM play_sessions WHERE (?1 IS NULL OR project_id = ?1)",
+    )
+    .bind(&input.project_id)
+    .fetch_one(&mut *snapshot)
+    .await?;
+    let entries = sqlx::query_as(
+        r#"
+        SELECT session.id, session.project_id, project.name AS project_name,
+               version.version_label, session.started_at, session.started_at_known,
+               session.effective_duration_seconds, session.source, session.status, session.note
+        FROM play_sessions session
+        JOIN projects project ON project.id = session.project_id
+        LEFT JOIN project_versions version ON version.id = session.project_version_id
+            AND version.project_id = session.project_id
+        WHERE (?1 IS NULL OR session.project_id = ?1)
+        ORDER BY session.started_at_known DESC,
+                 CASE WHEN session.started_at_known = 1 THEN session.started_at ELSE session.created_at END DESC,
+                 session.created_at DESC, session.id DESC
+        LIMIT ?2 OFFSET ?3
+        "#,
+    )
+    .bind(&input.project_id)
+    .bind(input.limit.clamp(1, 200))
+    .bind(input.offset.max(0))
+    .fetch_all(&mut *snapshot)
+    .await?;
+    snapshot.commit().await?;
+    Ok(PlayHistoryPage { entries, total })
+}
+
 pub async fn update_idle(
     pool: &SqlitePool,
     app: Option<&AppHandle>,
@@ -110,6 +150,7 @@ pub async fn create_manual(
         project_version_service::session_version(pool, &input.project_id, Some(id)).await?;
     }
     let duration = chrono::Duration::seconds(input.duration_seconds);
+    let started_at_known = input.started_at.is_some();
     let started = match input.started_at {
         Some(value) => DateTime::parse_from_rfc3339(value.trim())
             .map_err(|_| AppError::Validation("开始时间必须是有效的 RFC 3339 时间".into()))?
@@ -119,11 +160,11 @@ pub async fn create_manual(
     let ended = started
         .checked_add_signed(duration)
         .ok_or_else(|| AppError::Validation("游玩时间超出有效范围".into()))?;
-    let row = sqlx::query_as("INSERT INTO play_sessions (id, project_id, project_version_id, started_at, ended_at, checkpoint_at, raw_duration_seconds, idle_deduction_seconds, effective_duration_seconds, source, tracking_mode, status, idle_manually_edited, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', 'completed', 1, ?) RETURNING *")
+    let row = sqlx::query_as("INSERT INTO play_sessions (id, project_id, project_version_id, started_at, ended_at, checkpoint_at, raw_duration_seconds, idle_deduction_seconds, effective_duration_seconds, source, tracking_mode, status, idle_manually_edited, note, started_at_known) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', 'manual', 'completed', 1, ?, ?) RETURNING *")
         .bind(Uuid::new_v4().to_string()).bind(input.project_id).bind(input.project_version_id)
         .bind(timestamp(started)).bind(timestamp(ended)).bind(timestamp(ended))
         .bind(input.duration_seconds).bind(input.idle_deduction_seconds).bind(input.duration_seconds - input.idle_deduction_seconds)
-        .bind(input.note).fetch_one(pool).await?;
+        .bind(input.note).bind(started_at_known).fetch_one(pool).await?;
     emit(app, &row);
     Ok(row)
 }

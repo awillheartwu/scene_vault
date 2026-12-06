@@ -100,6 +100,7 @@ pub struct ProjectVersionOverview {
     pub unassigned_archived_bytes: i64,
     pub versions: Vec<ProjectVersionSummary>,
     pub installations: Vec<ProjectVersionInstallationView>,
+    pub dialogue_total_version_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -158,6 +159,15 @@ pub struct CreateProjectVersionInput {
     pub sort_order: i64,
     #[serde(default)]
     pub set_active: bool,
+    #[serde(default)]
+    pub replace_dialogue_total_version_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetProjectDialogueTotalInput {
+    pub project_id: String,
+    pub version_ids: Option<Vec<String>>,
 }
 
 // Missing fields retain their values; explicit JSON null clears nullable fields.
@@ -199,6 +209,8 @@ pub struct SetActiveProjectVersionInput {
 pub struct DeleteProjectVersionInput {
     #[serde(default)]
     pub confirm_discard_unsynced_note: bool,
+    #[serde(default)]
+    pub confirm_dialogue_total_change: bool,
     pub project_id: String,
     pub version_id: String,
 }

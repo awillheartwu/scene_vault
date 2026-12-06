@@ -79,11 +79,16 @@ export interface VersionExternalSync {
   projectId: string;
   projectVersionId: string;
   profileId: string;
+  targetWorkId: string | null;
+  targetWorkSlug: string | null;
+  targetWorkTitle: string | null;
+  usesVersionWork: boolean;
   externalVersionId: string | null;
   lastRedirectedFromVersionId: string | null;
   svRevision: number;
   pendingSnapshotJson: string | null;
   pendingContentFingerprint: string | null;
+  pendingDeliveryUncertain: boolean;
   lastPushedRevision: number | null;
   lastAdoptedRevision: number | null;
   lastPushStatus: ExternalPushStatus | null;
@@ -93,6 +98,44 @@ export interface VersionExternalSync {
   lastPushedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+function externalVersionUncertainPending(row: VersionExternalSync | null | undefined): boolean {
+  return row?.pendingDeliveryUncertain ?? false;
+}
+
+export function externalVersionTargetLocked(row: VersionExternalSync | null | undefined): boolean {
+  if (!row) return false;
+  return row.lastPushedRevision !== null
+    || row.lastAdoptedRevision !== null
+    || externalVersionUncertainPending(row);
+}
+
+export function externalVersionMustReplay(row: VersionExternalSync | null | undefined): boolean {
+  if (!row) return false;
+  return externalVersionUncertainPending(row)
+    || (row.lastPushedRevision === row.svRevision && row.targetWorkId === null && row.pendingSnapshotJson !== null);
+}
+
+export function externalVersionPushBlockedByConflict(row: VersionExternalSync | null | undefined): boolean {
+  if (!row) return false;
+  return (row.lastErrorCode === "SV_BINDING_CONFLICT" && externalVersionTargetLocked(row))
+    || (row.lastErrorCode === "EXTERNAL_VERSION_COLLISION" && row.lastHttpStatus === 200);
+}
+
+export function externalVersionWork(
+  row: VersionExternalSync | null | undefined,
+  projectDefault: ProjectExternalBinding | null | undefined,
+): { id: string; label: string } | null {
+  if (row && (row.usesVersionWork || externalVersionTargetLocked(row))) {
+    const id = row.targetWorkId;
+    return id ? { id, label: row.targetWorkTitle || row.targetWorkSlug || id } : null;
+  }
+  if (!projectDefault) return null;
+  return {
+    id: projectDefault.externalWorkId,
+    label: projectDefault.externalWorkTitle || projectDefault.externalWorkSlug || projectDefault.externalWorkId,
+  };
 }
 
 export interface ProjectExternalSyncOverview {
@@ -140,6 +183,18 @@ export interface PushExternalVersionInput {
   draftTitleCn?: string | null;
   draftTitleOriginal?: string | null;
   forceNewRevision?: boolean;
+  expectedContentFingerprint?: string;
+}
+
+export interface SetExternalVersionTargetInput {
+  projectId: string;
+  projectVersionId: string;
+  profileId: string;
+  externalWorkId: string | null;
+  externalWorkSlug: string | null;
+  externalWorkTitle: string | null;
+  externalVersionId: string | null;
+  expectedProjectDefaultWorkId: string | null;
 }
 
 export interface ExternalVersionPushPreview {
@@ -150,7 +205,9 @@ export interface ExternalVersionPushPreview {
   isReplay: boolean;
   nextRevision: number;
   willCreateDraftWork: boolean;
-  boundWork: ProjectExternalBinding | null;
+  localVersionLabel: string;
+  targetWorkTitle: string;
+  usesVersionWork: boolean;
 }
 
 export interface ExternalVersionPushResult {
@@ -222,6 +279,9 @@ export const externalConnectorApi = {
   unbindProjectWork: (projectId: string, profileId: string) =>
     invoke<void>("unbind_project_external_work", { projectId, profileId }),
 
+  setVersionTarget: (input: SetExternalVersionTargetInput) =>
+    invoke<void>("set_external_version_target", { input }),
+
   previewVersionPush: (input: PushExternalVersionInput) =>
     invoke<ExternalVersionPushPreview>("preview_external_version_push", {
       input: {
@@ -247,6 +307,7 @@ export const externalConnectorApi = {
         draftTitleCn: input.draftTitleCn ?? null,
         draftTitleOriginal: input.draftTitleOriginal ?? null,
         forceNewRevision: input.forceNewRevision ?? false,
+        expectedContentFingerprint: input.expectedContentFingerprint ?? null,
       },
     }),
 };

@@ -29,6 +29,7 @@ export interface PlaySession {
   projectVersionId: string | null;
   installationId: string | null;
   startedAt: string;
+  startedAtKnown: boolean;
   endedAt: string | null;
   checkpointAt: string;
   rawDurationSeconds: number;
@@ -60,6 +61,54 @@ export interface ListPlaySessionsInput {
   limit?: number;
 }
 
+export interface PlayHistoryEntry {
+  id: string;
+  projectId: string;
+  projectName: string;
+  versionLabel: string | null;
+  startedAt: string;
+  startedAtKnown: boolean;
+  effectiveDurationSeconds: number;
+  source: PlaySessionSource;
+  status: PlaySessionStatus;
+  note: string | null;
+}
+
+interface PlayHistoryPage {
+  entries: PlayHistoryEntry[];
+  total: number;
+}
+
+export interface PlayActivityBucket {
+  effectiveSeconds: number;
+  estimated: boolean;
+  segments?: { projectId: string | null; effectiveSeconds: number }[];
+}
+
+export interface PlayActivityProject {
+  projectId: string;
+  projectName: string;
+  effectiveSeconds: number;
+}
+
+export interface PlayActivitySpan extends PlayActivityProject {
+  id: string;
+  versionLabel: string | null;
+  startMs: number;
+  endMs: number;
+  status: PlaySessionStatus;
+  estimated: boolean;
+}
+
+export interface PlayActivity {
+  buckets: PlayActivityBucket[];
+  projects: PlayActivityProject[];
+  timeline: PlayActivitySpan[];
+  sessionCount: number;
+  unknownCount: number;
+  unknownSeconds: number;
+}
+
 export interface UpdatePlaySessionIdleInput {
   projectId: string;
   sessionId: string;
@@ -77,6 +126,12 @@ export interface CreateManualPlaySessionInput {
 }
 
 export const playSessionApi = {
+  getActivity: (input: { projectId: string | null; boundariesMs: number[]; includeProjectBreakdown?: boolean }) =>
+    invoke<PlayActivity>("get_play_activity", { input }),
+
+  listHistory: (input: { projectId: string | null; limit: number; offset: number }) =>
+    invoke<PlayHistoryPage>("list_play_history", { input }),
+
   listSessions: (input: ListPlaySessionsInput) =>
     invoke<PlaySession[]>("list_play_sessions", {
       input: {

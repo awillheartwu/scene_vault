@@ -59,6 +59,7 @@ const manualOpen = ref(false);
 const manualHours = ref("1");
 const manualMinutes = ref("0");
 const manualIdleMinutes = ref("0");
+const manualStartedAt = ref("");
 const manualNote = ref("");
 const manualVersionId = ref<string>("");
 
@@ -134,6 +135,7 @@ function openManualForm() {
   manualHours.value = "1";
   manualMinutes.value = "0";
   manualIdleMinutes.value = "0";
+  manualStartedAt.value = "";
   manualNote.value = "";
   manualVersionId.value = props.unassignedOnly ? "" : (props.projectVersionId ?? "");
   manualOpen.value = true;
@@ -165,6 +167,11 @@ async function submitManual() {
     toast.error("挂机扣减不能大于补录总时长");
     return;
   }
+  const startedAt = manualStartedAt.value ? new Date(manualStartedAt.value) : null;
+  if (startedAt && !Number.isFinite(startedAt.getTime())) {
+    toast.error("请输入有效的开始时间");
+    return;
+  }
 
   busy.value = true;
   try {
@@ -173,6 +180,7 @@ async function submitManual() {
       projectVersionId: manualVersionId.value || null,
       durationSeconds,
       idleDeductionSeconds: idleSeconds,
+      startedAt: startedAt?.toISOString() ?? null,
       note: manualNote.value.trim() || null,
     });
     manualOpen.value = false;
@@ -400,6 +408,10 @@ onMounted(async () => {
           </select>
         </label>
       </div>
+      <label class="manual-field manual-start-field">
+        <span>开始时间（可选）</span>
+        <input v-model="manualStartedAt" type="datetime-local" :disabled="busy" />
+      </label>
       <div class="manual-note-row">
         <input
           v-model="manualNote"
@@ -446,7 +458,7 @@ onMounted(async () => {
             </span>
           </div>
           <div class="session-meta">
-            <span>{{ formatStartedAt(session.startedAt) }}</span>
+            <span>{{ session.startedAtKnown === false ? "日期未知" : formatStartedAt(session.startedAt) }}</span>
             <span v-if="session.executableName">· {{ session.executableName }}</span>
             <span v-if="session.idleDeductionSeconds > 0">
               · 原始 {{ formatPlayDuration(session.rawDurationSeconds) }}
@@ -697,6 +709,8 @@ onMounted(async () => {
   align-items: center;
   gap: 8px;
 }
+
+.manual-start-field { align-self: flex-start; max-width: 100%; }
 
 .manual-note-input {
   flex: 1;

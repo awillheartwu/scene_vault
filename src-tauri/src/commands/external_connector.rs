@@ -102,6 +102,14 @@ pub async fn preview_external_version_push(
 }
 
 #[tauri::command]
+pub async fn set_external_version_target(
+    state: State<'_, AppState>,
+    input: SetExternalVersionTargetInput,
+) -> Result<(), AppError> {
+    external_connector_service::set_external_version_target(&state.pool, input).await
+}
+
+#[tauri::command]
 pub async fn push_external_version(
     app: AppHandle,
     state: State<'_, AppState>,

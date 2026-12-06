@@ -2092,9 +2092,14 @@ async fn migration_0013_cleans_polluted_face_data_and_backfills_primary_rows() {
     let fixture = test_support::project_with_directories(&pool, "Migration")
         .await
         .expect("project");
-    let session = test_support::start_session(&pool, &fixture.project_id)
+    // The capture service starts sessions with release metadata added in migration 0036.
+    let session_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO capture_sessions (id, project_id) VALUES (?, ?)")
+        .bind(&session_id)
+        .bind(&fixture.project_id)
+        .execute(&pool)
         .await
-        .expect("session");
+        .expect("seed pre-0013 session");
     let character = character_service::create(
         &pool,
         CreateCharacterInput {
@@ -2114,7 +2119,7 @@ async fn migration_0013_cleans_polluted_face_data_and_backfills_primary_rows() {
     )
     .bind(&item_id)
     .bind(&fixture.project_id)
-    .bind(&session.id)
+    .bind(&session_id)
     .bind(capture_service::path_to_string(&source))
     .bind(5_i64)
     .bind("migration-seed")

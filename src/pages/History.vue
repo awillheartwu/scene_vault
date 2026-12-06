@@ -4,7 +4,7 @@ import { describeError } from '@/lib/vision-errors';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { Archive, CheckSquare, ExternalLink, Eye, EyeOff, FileClock, Filter, Image, Layers, RefreshCw, RotateCcw, Sparkles, Trash2, UserRound, X } from "@lucide/vue";
+import { Archive, CheckSquare, ExternalLink, Eye, EyeOff, Filter, Image, Layers, RefreshCw, RotateCcw, Sparkles, Trash2, UserRound, X } from "@lucide/vue";
 import CaptureThumbnail from "@/components/capture/CaptureThumbnail.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
 import { useProjectEngineBadges } from "@/composables/useProjectEngineBadges";
@@ -14,11 +14,9 @@ import {
   captureVariantReadReason,
 } from "@/components/capture/capture-file-state";
 import PaginationControls from "@/components/common/PaginationControls.vue";
-import DebugLogPanel from "@/components/history/DebugLogPanel.vue";
 import PageHeader from "@/components/layout/PageHeader.vue";
 import ResponsiveDetailPanel from "@/components/layout/ResponsiveDetailPanel.vue";
 import { ContextMenu } from "@/components/ui/context-menu";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useContextMenu, type ContextMenuItem } from "@/composables/useContextMenu";
 import { useAdaptiveLayout } from "@/composables/useAdaptiveLayout";
 import {
@@ -38,10 +36,10 @@ import {
 } from "@/lib/image-facts";
 import { versionApi, type ProjectVersion } from "@/lib/version-api";
 import { toast } from "@/lib/toast";
+import { CURRENT_PROJECT_KEY, syncCurrentProject } from "@/lib/current-project";
 
 const route = useRoute();
 const { isWideLayout } = useAdaptiveLayout();
-const CURRENT_PROJECT_KEY = "scene-vault.capture.project";
 
 const projects = ref<Project[]>([]);
 const { engineVersions, refreshEngineBadges } = useProjectEngineBadges();
@@ -49,6 +47,7 @@ const sessions = ref<CaptureSession[]>([]);
 const characters = ref<Character[]>([]);
 const versions = ref<ProjectVersion[]>([]);
 const projectId = ref("");
+syncCurrentProject(projectId, projects);
 const sessionId = ref("");
 const versionFilter = ref("");
 const status = ref("");
@@ -64,7 +63,6 @@ const detailOpen = ref(false);
 const loading = ref(false);
 const errorMessage = ref("");
 const showPrivate = ref(false);
-const activeView = ref<"captures" | "logs">("captures");
 const entryMenu = useContextMenu();
 const unlisteners: UnlistenFn[] = [];
 let componentActive = true;
@@ -179,7 +177,6 @@ async function loadProjectFilters() {
     total.value = 0;
     return;
   }
-  localStorage.setItem(CURRENT_PROJECT_KEY, projectId.value);
   const [nextSessions, nextCharacters, versionOverview] = await Promise.all([
     captureApi.listSessions(projectId.value),
     captureApi.listCharacters(projectId.value),
@@ -456,303 +453,297 @@ onBeforeUnmount(() => {
 <template>
   <section class="history-page">
     <PageHeader
-      eyebrow="记录与诊断"
-      title="历史记录"
-      description="查看截图归档结果和应用本地运行日志。"
+      eyebrow="项目截图"
+      title="截图历史"
+      description="查看项目截图和归档结果。"
     >
       <template #actions>
-        <button v-if="activeView === 'captures'" type="button" class="secondary-action" :disabled="loading" @click="load">
+        <button type="button" class="secondary-action" :disabled="loading" @click="load">
           <RefreshCw :size="17" :class="{ 'animate-spin': loading }" />刷新
         </button>
       </template>
     </PageHeader>
 
-    <Tabs v-model="activeView" class="history-view-tabs">
-      <TabsList aria-label="历史内容">
-        <TabsTrigger value="captures"><Image :size="16" />截图历史</TabsTrigger>
-        <TabsTrigger value="logs"><FileClock :size="16" />调试日志</TabsTrigger>
-      </TabsList>
-    </Tabs>
+    <div v-if="errorMessage" class="capture-alert" role="alert">{{ errorMessage }}</div>
 
-    <template v-if="activeView === 'captures'">
-      <div v-if="errorMessage" class="capture-alert" role="alert">{{ errorMessage }}</div>
-
-      <div class="history-filters" aria-label="历史筛选">
-        <Filter :size="17" />
-        <div class="history-project-filter"><span>项目</span><ProjectSelect v-model="projectId" :projects="projects" :engine-versions="engineVersions" label="历史项目" @open="refreshEngineBadges" /></div>
-        <label>版本<select v-model="versionFilter"><option value="">全部版本</option><option value="unassigned">未归属版本</option><option v-for="version in versions" :key="version.id" :value="version.id">{{ version.versionLabel }}</option></select></label>
-        <label>会话<select v-model="sessionId"><option value="">全部会话</option><option v-for="session in sessions" :key="session.id" :value="session.id">{{ new Date(session.startedAt).toLocaleString() }}</option></select></label>
-        <label>状态<select v-model="status"><option value="">全部状态</option><option value="awaiting_label">等待标记</option><option value="queued">排队中</option><option value="processing">处理中</option><option value="archive_pending">等待归档</option><option value="completed">已完成</option><option value="failed">失败</option></select></label>
-        <label>角色<select v-model="characterId"><option value="">全部角色</option><option v-for="character in characters" :key="character.id" :value="character.id">{{ character.name }}</option></select></label>
-        <button type="button" class="private-toggle" :class="{ on: showPrivate }" @click="togglePrivate">
-          <EyeOff v-if="!showPrivate" :size="15" /><Eye v-else :size="15" />
+    <div class="history-filters" aria-label="历史筛选">
+      <div class="history-project-filter">
+        <Filter :size="17" aria-hidden="true" />
+        <span>项目</span>
+        <ProjectSelect v-model="projectId" :projects="projects" :engine-versions="engineVersions" label="历史项目" @open="refreshEngineBadges" />
+      </div>
+      <label>版本<select v-model="versionFilter"><option value="">全部版本</option><option value="unassigned">未归属版本</option><option v-for="version in versions" :key="version.id" :value="version.id">{{ version.versionLabel }}</option></select></label>
+      <label class="history-session-filter">会话<select v-model="sessionId"><option value="">全部会话</option><option v-for="session in sessions" :key="session.id" :value="session.id">{{ new Date(session.startedAt).toLocaleString() }}</option></select></label>
+      <label>状态<select v-model="status"><option value="">全部状态</option><option value="awaiting_label">等待标记</option><option value="queued">排队中</option><option value="processing">处理中</option><option value="archive_pending">等待归档</option><option value="completed">已完成</option><option value="failed">失败</option></select></label>
+      <label>角色<select v-model="characterId"><option value="">全部角色</option><option v-for="character in characters" :key="character.id" :value="character.id">{{ character.name }}</option></select></label>
+      <div class="history-filter-summary">
+        <button type="button" class="private-toggle" :class="{ on: showPrivate }" :aria-pressed="showPrivate" @click="togglePrivate">
+          <EyeOff v-if="!showPrivate" :size="15" aria-hidden="true" /><Eye v-else :size="15" aria-hidden="true" />
           {{ showPrivate ? "收藏图可见" : "收藏图已隐藏" }}
         </button>
         <span>{{ total }} 条记录</span>
       </div>
+    </div>
 
-      <div class="history-pagination-row">
-        <div class="history-batch-bar">
-          <CaptureResetActions
-            class="history-reset-actions"
-            ref="resetActions"
-            triggerless
-            v-model:selecting="resetSelecting"
-            select-all-label="全选筛选结果"
-            :has-items="resetSelectableIds.length > 0"
-            :filter="resetFilter"
-            :selected-ids="resetSelectedIds"
-            :selectable-ids="resetSelectableIds"
-            @clear="resetSelectedIds = []"
-            @select-all="resetSelectedIds = $event"
-            @updated="load"
-          />
-          <template v-if="!isAnySelecting">
-            <button
-              v-if="resetSelectableIds.length > 0"
-              type="button"
-              class="secondary-action history-batch-btn"
-              :disabled="!projectId"
-              title="多选已分类截图，撤回为待标记并可选清理归档文件（保留版本印记）"
-              @click="resetActions?.startSelection()"
-            >
-              <RotateCcw :size="14" />撤销图片
-            </button>
-            <button
-              v-if="filtered.length > 0 && versions.length > 0"
-              type="button"
-              class="secondary-action history-batch-btn"
-              :disabled="!projectId"
-              title="多选截图（含未分类）批量修改所属游戏版本，不改动磁盘文件"
-              @click="startVersionSelection"
-            >
-              <Layers :size="14" />迁移版本
-            </button>
-          </template>
-          <div v-else-if="versionSelecting" class="history-batch-version">
-            <span class="history-batch-count">已选 {{ versionSelectedIds.length }} 张</span>
-            <button
-              type="button"
-              class="secondary-action history-batch-btn"
-              :disabled="!pageEntryIds.length"
-              @click="toggleSelectPageForVersion"
-            >
-              <CheckSquare :size="14" />{{ allPageSelectedForVersion ? "取消本页" : "全选本页" }}
-            </button>
-            <select v-model="batchAssignTargetVersion" :disabled="assigningVersion" aria-label="批量迁移目标版本">
-              <option value="">设为未归属</option>
-              <option v-for="version in versions" :key="version.id" :value="version.id">
-                {{ version.versionLabel }}
-              </option>
-            </select>
-            <button
-              type="button"
-              class="primary-action history-batch-btn"
-              :disabled="assigningVersion || !versionSelectedIds.length"
-              @click="assignVersionToItems(versionSelectedIds, batchAssignTargetVersion || null)"
-            >
-              <Layers :size="14" />迁移到该版本（{{ versionSelectedIds.length }}）
-            </button>
-            <button
-              type="button"
-              class="secondary-action history-batch-btn"
-              @click="cancelVersionSelection"
-            >
-              <X :size="14" />退出
-            </button>
-          </div>
-        </div>
-        <PaginationControls
-          v-if="total > 0"
-          :page="page"
-          :page-size="pageSize"
-          :total="total"
-          @update:page="onPageChange"
-          @update:page-size="onPageSizeChange"
+    <div class="history-pagination-row">
+      <div class="history-batch-bar">
+        <CaptureResetActions
+          class="history-reset-actions"
+          ref="resetActions"
+          triggerless
+          v-model:selecting="resetSelecting"
+          select-all-label="全选筛选结果"
+          :has-items="resetSelectableIds.length > 0"
+          :filter="resetFilter"
+          :selected-ids="resetSelectedIds"
+          :selectable-ids="resetSelectableIds"
+          @clear="resetSelectedIds = []"
+          @select-all="resetSelectedIds = $event"
+          @updated="load"
         />
+        <template v-if="!isAnySelecting">
+          <button
+            v-if="resetSelectableIds.length > 0"
+            type="button"
+            class="secondary-action history-batch-btn"
+            :disabled="!projectId"
+            title="多选已分类截图，撤回为待标记并可选清理归档文件（保留版本印记）"
+            @click="resetActions?.startSelection()"
+          >
+            <RotateCcw :size="14" />撤销图片
+          </button>
+          <button
+            v-if="filtered.length > 0 && versions.length > 0"
+            type="button"
+            class="secondary-action history-batch-btn"
+            :disabled="!projectId"
+            title="多选截图（含未分类）批量修改所属游戏版本，不改动磁盘文件"
+            @click="startVersionSelection"
+          >
+            <Layers :size="14" />迁移版本
+          </button>
+        </template>
+        <div v-else-if="versionSelecting" class="history-batch-version">
+          <span class="history-batch-count">已选 {{ versionSelectedIds.length }} 张</span>
+          <button
+            type="button"
+            class="secondary-action history-batch-btn"
+            :disabled="!pageEntryIds.length"
+            @click="toggleSelectPageForVersion"
+          >
+            <CheckSquare :size="14" />{{ allPageSelectedForVersion ? "取消本页" : "全选本页" }}
+          </button>
+          <select v-model="batchAssignTargetVersion" :disabled="assigningVersion" aria-label="批量迁移目标版本">
+            <option value="">设为未归属</option>
+            <option v-for="version in versions" :key="version.id" :value="version.id">
+              {{ version.versionLabel }}
+            </option>
+          </select>
+          <button
+            type="button"
+            class="primary-action history-batch-btn"
+            :disabled="assigningVersion || !versionSelectedIds.length"
+            @click="assignVersionToItems(versionSelectedIds, batchAssignTargetVersion || null)"
+          >
+            <Layers :size="14" />迁移到该版本（{{ versionSelectedIds.length }}）
+          </button>
+          <button
+            type="button"
+            class="secondary-action history-batch-btn"
+            @click="cancelVersionSelection"
+          >
+            <X :size="14" />退出
+          </button>
+        </div>
+      </div>
+      <PaginationControls
+        v-if="total > 0"
+        :page="page"
+        :page-size="pageSize"
+        :total="total"
+        @update:page="onPageChange"
+        @update:page-size="onPageSizeChange"
+      />
+    </div>
+
+    <div class="history-workspace">
+      <div class="history-list" role="list" aria-label="截图历史记录">
+        <div
+          v-for="entry in filtered"
+          :key="entry.id"
+          role="listitem"
+          class="history-row"
+          :class="{
+            selected: !isAnySelecting && selected?.id === entry.id,
+            'reset-selected':
+              (resetSelecting && resetSelectedIds.includes(entry.id)) ||
+              (versionSelecting && versionSelectedIds.includes(entry.id)),
+          }"
+          @click="onEntryClick(entry)"
+          @contextmenu="onEntryContext($event, entry)"
+        >
+          <input
+            v-if="resetSelecting"
+            class="history-selection"
+            :disabled="entry.classification === 'unclassified'"
+            v-model="resetSelectedIds"
+            type="checkbox"
+            :value="entry.id"
+            :aria-label="`勾选撤销 ${pathFileName(entry.sourcePath)}`"
+            @click.stop
+            @keydown.stop
+          />
+          <input
+            v-else-if="versionSelecting"
+            class="history-selection"
+            v-model="versionSelectedIds"
+            type="checkbox"
+            :value="entry.id"
+            :aria-label="`勾选迁移版本 ${pathFileName(entry.sourcePath)}`"
+            @click.stop
+            @keydown.stop
+          />
+          <button
+            type="button"
+            class="history-row-select"
+            data-context-allow
+            :aria-label="`查看 ${pathFileName(entry.sourcePath)}`"
+            :aria-describedby="`history-version-${entry.id}`"
+          >
+          <div class="history-thumb"><CaptureThumbnail :item="entry" variant="destination" fallback-variant="source" /></div>
+          <div class="history-main">
+            <strong>{{ pathFileName(entry.sourcePath) }}</strong>
+            <span>
+              {{ new Date(entry.capturedAt).toLocaleString() }} · {{ entry.projectName }}
+            </span>
+          </div>
+          <div class="history-character"><UserRound :size="15" /><span>{{ entry.characterName || "未标记" }}</span></div>
+          <div
+            :id="`history-version-${entry.id}`"
+            class="history-version"
+            :class="{ unassigned: !entry.versionLabel }"
+            :title="entry.versionLabel ?? '未归属版本'"
+          >
+            <Layers :size="11" aria-hidden="true" />
+            <span>{{ entry.versionLabel ?? "未归属版本" }}</span>
+          </div>
+          <div class="history-media">
+            <span>原图 {{ formatResolution(entry.sourceImage?.width, entry.sourceImage?.height) ?? "—" }}</span>
+            <span>归档 {{ formatResolution(entry.destinationImage?.width, entry.destinationImage?.height) ?? "—" }}</span>
+          </div>
+          <div class="history-status">
+            <span class="status-pill" :data-status="entry.status">{{ captureStatusLabel(entry.status, entry.failureStage) }}</span>
+            <span
+              v-for="issue in captureFileIssues(entry)"
+              :key="issue.kind"
+              class="file-state-chip"
+              :data-state="issue.state"
+            >{{ issue.label }}</span>
+          </div>
+          </button>
+        </div>
+        <div v-if="!filtered.length && !loading" class="history-empty">没有符合筛选条件的截图。</div>
       </div>
 
-      <div class="history-workspace">
-        <div class="history-list" role="list" aria-label="截图历史记录">
-          <div
-            v-for="entry in filtered"
-            :key="entry.id"
-            role="listitem"
-            class="history-row"
-            :class="{
-              selected: !isAnySelecting && selected?.id === entry.id,
-              'reset-selected':
-                (resetSelecting && resetSelectedIds.includes(entry.id)) ||
-                (versionSelecting && versionSelectedIds.includes(entry.id)),
-            }"
-            @click="onEntryClick(entry)"
-            @contextmenu="onEntryContext($event, entry)"
-          >
-            <input
-              v-if="resetSelecting"
-              class="history-selection"
-              :disabled="entry.classification === 'unclassified'"
-              v-model="resetSelectedIds"
-              type="checkbox"
-              :value="entry.id"
-              :aria-label="`勾选撤销 ${pathFileName(entry.sourcePath)}`"
-              @click.stop
-              @keydown.stop
+      <ResponsiveDetailPanel
+        v-if="selected"
+        :open="detailOpen"
+        :title="pathFileName(selected.sourcePath)"
+        description="记录详情"
+        @update:open="detailOpen = $event"
+      >
+        <div class="history-detail">
+          <div v-if="isWideLayout" class="history-detail-heading">
+            <div class="history-detail-title">
+              <span class="eyebrow">记录详情</span>
+              <h2>{{ pathFileName(selected.sourcePath) }}</h2>
+            </div>
+          </div>
+          <div class="detail-preview">
+            <CaptureThumbnail
+              :item="selected"
+              :variant="selected.destinationPath ? 'destination' : 'source'"
+              :fallback-variant="selected.destinationPath ? 'source' : undefined"
+              size="full"
             />
-            <input
-              v-else-if="versionSelecting"
-              class="history-selection"
-              v-model="versionSelectedIds"
-              type="checkbox"
-              :value="entry.id"
-              :aria-label="`勾选迁移版本 ${pathFileName(entry.sourcePath)}`"
-              @click.stop
-              @keydown.stop
-            />
+          </div>
+
+          <dl>
+            <div><dt>状态</dt><dd>{{ captureStatusLabel(selected.status, selected.failureStage) }}</dd></div>
+            <div
+              v-for="issue in captureFileIssues(selected)"
+              :key="issue.kind"
+              class="file-issue-row"
+            >
+              <dt>{{ issue.kind === "source" ? "原图" : "目标文件" }}</dt>
+              <dd :data-state="issue.state">{{ issue.label }}</dd>
+            </div>
+            <div><dt>角色</dt><dd>{{ selected.characterName || "未标记" }}</dd></div>
+            <div>
+              <dt>版本</dt>
+              <dd class="detail-version-assign">
+                <Layers :size="13" aria-hidden="true" />
+                <select
+                  :value="selected.projectVersionId ?? ''"
+                  :disabled="assigningVersion"
+                  aria-label="修改截图归属版本"
+                  @change="
+                    assignVersionToItems(
+                      [selected.id],
+                      ($event.target as HTMLSelectElement).value || null,
+                    )
+                  "
+                >
+                  <option value="">未归属版本</option>
+                  <option v-for="version in versions" :key="version.id" :value="version.id">
+                    {{ version.versionLabel }}
+                  </option>
+                </select>
+              </dd>
+            </div>
+            <div v-if="selectedSourceLine"><dt>原图</dt><dd>{{ selectedSourceLine }}</dd></div>
+            <div v-if="selectedDestinationLine">
+              <dt>归档图</dt>
+              <dd :title="selectedDestinationLine.tooltip ?? undefined">
+                {{ selectedDestinationLine.text }}
+              </dd>
+            </div>
+            <div><dt>会话</dt><dd>{{ selected.sessionStatus }}</dd></div>
+            <div><dt>捕获时间</dt><dd>{{ new Date(selected.capturedAt).toLocaleString() }}</dd></div>
+            <div v-if="selected.processingWarningsJson !== '[]'"><dt>处理提示</dt><dd>{{ selected.processingWarningsJson }}</dd></div>
+            <div v-if="selected.errorMessage" class="detail-error"><dt>错误</dt><dd>{{ selected.errorMessage }}</dd></div>
+          </dl>
+
+          <div class="detail-paths">
             <button
               type="button"
-              class="history-row-select"
-              data-context-allow
-              :aria-label="`查看 ${pathFileName(entry.sourcePath)}`"
-              :aria-describedby="`history-version-${entry.id}`"
-            >
-            <div class="history-thumb"><CaptureThumbnail :item="entry" variant="destination" fallback-variant="source" /></div>
-            <div class="history-main">
-              <strong>{{ pathFileName(entry.sourcePath) }}</strong>
-              <span>
-                {{ new Date(entry.capturedAt).toLocaleString() }} · {{ entry.projectName }}
-              </span>
-            </div>
-            <div class="history-character"><UserRound :size="15" /><span>{{ entry.characterName || "未标记" }}</span></div>
-            <div
-              :id="`history-version-${entry.id}`"
-              class="history-version"
-              :class="{ unassigned: !entry.versionLabel }"
-              :title="entry.versionLabel ?? '未归属版本'"
-            >
-              <Layers :size="11" aria-hidden="true" />
-              <span>{{ entry.versionLabel ?? "未归属版本" }}</span>
-            </div>
-            <div class="history-media">
-              <span>原图 {{ formatResolution(entry.sourceImage?.width, entry.sourceImage?.height) ?? "—" }}</span>
-              <span>归档 {{ formatResolution(entry.destinationImage?.width, entry.destinationImage?.height) ?? "—" }}</span>
-            </div>
-            <div class="history-status">
-              <span class="status-pill" :data-status="entry.status">{{ captureStatusLabel(entry.status, entry.failureStage) }}</span>
-              <span
-                v-for="issue in captureFileIssues(entry)"
-                :key="issue.kind"
-                class="file-state-chip"
-                :data-state="issue.state"
-              >{{ issue.label }}</span>
-            </div>
-            </button>
+              :disabled="captureVariantReadReason(selected, 'source') !== null"
+              :title="captureVariantReadReason(selected, 'source') ?? '在文件管理器中定位原图'"
+              @click="reveal(selected.sourcePath)"
+            ><Image :size="16" />显示原图<ExternalLink :size="13" /></button>
+            <button
+              v-if="selected.destinationPath"
+              type="button"
+              :disabled="captureVariantReadReason(selected, 'destination') !== null"
+              :title="captureVariantReadReason(selected, 'destination') ?? '在文件管理器中定位归档图'"
+              @click="reveal(selected.destinationPath)"
+            ><Archive :size="16" />显示归档图<ExternalLink :size="13" /></button>
+            <button
+              v-if="selected.destinationAvatarPath"
+              type="button"
+              :disabled="captureVariantReadReason(selected, 'avatar') !== null"
+              :title="captureVariantReadReason(selected, 'avatar') ?? '在文件管理器中定位头像'"
+              @click="reveal(selected.destinationAvatarPath)"
+            ><UserRound :size="16" />显示头像<ExternalLink :size="13" /></button>
+            <button v-if="canReprocess(selected)" type="button" :disabled="loading" @click="reprocess(selected)"><Sparkles :size="16" />重新识别<ExternalLink :size="13" /></button>
           </div>
-          <div v-if="!filtered.length && !loading" class="history-empty">没有符合筛选条件的截图。</div>
         </div>
+      </ResponsiveDetailPanel>
 
-        <ResponsiveDetailPanel
-          v-if="selected"
-          :open="detailOpen"
-          :title="pathFileName(selected.sourcePath)"
-          description="记录详情"
-          @update:open="detailOpen = $event"
-        >
-          <div class="history-detail">
-            <div v-if="isWideLayout" class="history-detail-heading">
-              <div class="history-detail-title">
-                <span class="eyebrow">记录详情</span>
-                <h2>{{ pathFileName(selected.sourcePath) }}</h2>
-              </div>
-            </div>
-            <div class="detail-preview">
-              <CaptureThumbnail
-                :item="selected"
-                :variant="selected.destinationPath ? 'destination' : 'source'"
-                :fallback-variant="selected.destinationPath ? 'source' : undefined"
-                size="full"
-              />
-            </div>
-
-            <dl>
-              <div><dt>状态</dt><dd>{{ captureStatusLabel(selected.status, selected.failureStage) }}</dd></div>
-              <div
-                v-for="issue in captureFileIssues(selected)"
-                :key="issue.kind"
-                class="file-issue-row"
-              >
-                <dt>{{ issue.kind === "source" ? "原图" : "目标文件" }}</dt>
-                <dd :data-state="issue.state">{{ issue.label }}</dd>
-              </div>
-              <div><dt>角色</dt><dd>{{ selected.characterName || "未标记" }}</dd></div>
-              <div>
-                <dt>版本</dt>
-                <dd class="detail-version-assign">
-                  <Layers :size="13" aria-hidden="true" />
-                  <select
-                    :value="selected.projectVersionId ?? ''"
-                    :disabled="assigningVersion"
-                    aria-label="修改截图归属版本"
-                    @change="
-                      assignVersionToItems(
-                        [selected.id],
-                        ($event.target as HTMLSelectElement).value || null,
-                      )
-                    "
-                  >
-                    <option value="">未归属版本</option>
-                    <option v-for="version in versions" :key="version.id" :value="version.id">
-                      {{ version.versionLabel }}
-                    </option>
-                  </select>
-                </dd>
-              </div>
-              <div v-if="selectedSourceLine"><dt>原图</dt><dd>{{ selectedSourceLine }}</dd></div>
-              <div v-if="selectedDestinationLine">
-                <dt>归档图</dt>
-                <dd :title="selectedDestinationLine.tooltip ?? undefined">
-                  {{ selectedDestinationLine.text }}
-                </dd>
-              </div>
-              <div><dt>会话</dt><dd>{{ selected.sessionStatus }}</dd></div>
-              <div><dt>捕获时间</dt><dd>{{ new Date(selected.capturedAt).toLocaleString() }}</dd></div>
-              <div v-if="selected.processingWarningsJson !== '[]'"><dt>处理提示</dt><dd>{{ selected.processingWarningsJson }}</dd></div>
-              <div v-if="selected.errorMessage" class="detail-error"><dt>错误</dt><dd>{{ selected.errorMessage }}</dd></div>
-            </dl>
-
-            <div class="detail-paths">
-              <button
-                type="button"
-                :disabled="captureVariantReadReason(selected, 'source') !== null"
-                :title="captureVariantReadReason(selected, 'source') ?? '在文件管理器中定位原图'"
-                @click="reveal(selected.sourcePath)"
-              ><Image :size="16" />显示原图<ExternalLink :size="13" /></button>
-              <button
-                v-if="selected.destinationPath"
-                type="button"
-                :disabled="captureVariantReadReason(selected, 'destination') !== null"
-                :title="captureVariantReadReason(selected, 'destination') ?? '在文件管理器中定位归档图'"
-                @click="reveal(selected.destinationPath)"
-              ><Archive :size="16" />显示归档图<ExternalLink :size="13" /></button>
-              <button
-                v-if="selected.destinationAvatarPath"
-                type="button"
-                :disabled="captureVariantReadReason(selected, 'avatar') !== null"
-                :title="captureVariantReadReason(selected, 'avatar') ?? '在文件管理器中定位头像'"
-                @click="reveal(selected.destinationAvatarPath)"
-              ><UserRound :size="16" />显示头像<ExternalLink :size="13" /></button>
-              <button v-if="canReprocess(selected)" type="button" :disabled="loading" @click="reprocess(selected)"><Sparkles :size="16" />重新识别<ExternalLink :size="13" /></button>
-            </div>
-          </div>
-        </ResponsiveDetailPanel>
-
-        <ResponsiveDetailPanel v-else :open="false" title="记录详情">
-          <div class="history-detail empty">选择一条历史记录查看详情。</div>
-        </ResponsiveDetailPanel>
-      </div>
-    </template>
-
-    <DebugLogPanel v-else />
+      <ResponsiveDetailPanel v-else :open="false" title="记录详情">
+        <div class="history-detail empty">选择一条历史记录查看详情。</div>
+      </ResponsiveDetailPanel>
+    </div>
     <CaptureDeleteDialog
       v-if="deleteTarget"
       :capture-item="deleteTarget"
@@ -764,9 +755,35 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.history-project-filter { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: 6px; color: var(--muted-foreground); font-size: 12px; }
-.history-project-filter > span { flex: none; }
-.history-project-filter :deep(.project-select-trigger) { width: 260px; max-width: 100%; flex: 1; }
+.history-filters { flex-wrap: wrap; gap: 8px 10px; }
+.history-filters > label,
+.history-project-filter {
+  flex: 1 1 112px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.history-filters > .history-session-filter { flex-basis: 166px; }
+.history-filters > label select { width: 0; min-width: 0; flex: 1; text-overflow: ellipsis; }
+.history-project-filter {
+  display: flex;
+  max-width: 350px;
+  flex: 2 1 212px;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+.history-project-filter > span, .history-project-filter > svg { flex: none; }
+.history-project-filter :deep(.project-select-trigger) { width: 0; flex: 1; }
+.history-filter-summary {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  margin-inline-start: auto;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.history-filter-summary .private-toggle > svg { flex: none; }
 .history-batch-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .history-batch-version { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .history-batch-count { color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
@@ -785,40 +802,6 @@ onBeforeUnmount(() => {
 
 .history-page > :deep(.page-header) {
   flex: none;
-}
-
-.history-view-tabs {
-  flex: none;
-  margin-bottom: 12px;
-}
-
-.history-view-tabs :deep([data-slot="tabs-list"]) {
-  width: 100%;
-  height: 42px;
-  justify-content: flex-start;
-  gap: 4px;
-  padding: 0;
-  border-bottom: 1px solid var(--border);
-  border-radius: 0;
-  background: transparent;
-}
-
-.history-view-tabs :deep([data-slot="tabs-trigger"]) {
-  height: 42px;
-  flex: none;
-  gap: 7px;
-  padding: 0 16px;
-  border-radius: 8px 8px 0 0;
-  color: var(--muted-foreground);
-  font-size: 12px;
-}
-
-.history-view-tabs :deep([data-slot="tabs-trigger"][data-state="active"]) {
-  border-color: var(--border);
-  border-bottom-color: var(--card);
-  background: var(--card);
-  color: var(--foreground);
-  box-shadow: inset 0 -2px var(--accent);
 }
 
 .history-list {
@@ -853,11 +836,6 @@ onBeforeUnmount(() => {
 @media (max-width: 1439px) {
   .history-page {
     padding: 22px 24px;
-  }
-
-  .history-filters {
-    flex-wrap: wrap;
-    row-gap: 8px;
   }
 
   .history-workspace {

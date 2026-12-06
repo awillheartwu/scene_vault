@@ -80,15 +80,17 @@ import {
   readWorkbenchSnapshot,
   writeWorkbenchSnapshot,
 } from "@/lib/workbench-cache";
+import { CURRENT_PROJECT_KEY, syncCurrentProject } from "@/lib/current-project";
 
 const { isWideLayout } = useAdaptiveLayout();
-const persistedProjectId = localStorage.getItem("scene-vault.capture.project");
+const persistedProjectId = localStorage.getItem(CURRENT_PROJECT_KEY);
 const cachedWorkbench = readWorkbenchSnapshot(persistedProjectId);
 const projects = ref<Project[]>(cachedWorkbench?.projects ?? []);
 const { engineVersions, refreshEngineBadges } = useProjectEngineBadges();
 const summaries = ref<CharacterSummary[]>(cachedWorkbench?.summaries ?? []);
 const characters = ref<Character[]>(cachedWorkbench?.characters ?? []);
 const projectId = ref(cachedWorkbench?.projectId ?? persistedProjectId ?? "");
+syncCurrentProject(projectId, projects);
 const rebuildProgress = ref<{ processed: number; total: number } | null>(null);
 const modelStatus = ref<FaceBankModelStatus | null>(cachedWorkbench?.modelStatus ?? null);
 const selectedCharacterId = ref<string | null>(
@@ -660,7 +662,6 @@ async function initialize() {
         : null;
       await loadCharacterData({ manageLoading: false });
     }
-    if (projectId.value) localStorage.setItem("scene-vault.capture.project", projectId.value);
     cacheCurrentWorkbench();
   } catch (error) {
     toast.error(normalizeError(error));
@@ -1104,9 +1105,6 @@ async function rebuildFaceBank() {
 watch(projectId, async () => {
   if (!initialized) return;
   itemPage.value = 1;
-  if (projectId.value) {
-    localStorage.setItem("scene-vault.capture.project", projectId.value);
-  }
   summaries.value = [];
   characters.value = [];
   items.value = [];

@@ -17,12 +17,16 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
 } from "@lucide/vue";
 import PageHeader from "@/components/layout/PageHeader.vue";
 import NoteEditorPanel from "@/components/notes/NoteEditorPanel.vue";
 import ProjectSelect from "@/components/project/ProjectSelect.vue";
 import ExternalSyncPanel from "@/components/version/ExternalSyncPanel.vue";
+import ProjectExternalBindingPanel from "@/components/version/ProjectExternalBindingPanel.vue";
+import DialogueTotalDialog from "@/components/version/DialogueTotalDialog.vue";
+import { externalConnectorApi, externalVersionWork, type ProjectExternalSyncOverview } from "@/lib/external-connector-api";
 import InstallationRemovalDialog from "@/components/version/InstallationRemovalDialog.vue";
 import PlaySessionPanel from "@/components/version/PlaySessionPanel.vue";
 import VersionEditDialog from "@/components/version/VersionEditDialog.vue";
@@ -51,8 +55,7 @@ import {
   type RemoveInstallationResult,
 } from "@/lib/version-api";
 import { describeError } from "@/lib/vision-errors";
-
-const CURRENT_PROJECT_KEY = "scene-vault.capture.project";
+import { CURRENT_PROJECT_KEY, syncCurrentProject } from "@/lib/current-project";
 
 const route = useRoute();
 const router = useRouter();
@@ -60,6 +63,7 @@ const { engineVersions, refreshEngineBadges } = useProjectEngineBadges();
 
 const projects = ref<Project[]>([]);
 const projectId = ref("");
+syncCurrentProject(projectId, projects);
 const overview = ref<ProjectVersionOverview | null>(null);
 const sourceDirs = ref<ProjectSourceDirectory[]>([]);
 const selectedVersionId = ref<string | null>(null);
@@ -68,6 +72,10 @@ const busy = ref(false);
 const errorMessage = ref("");
 
 const editDialogOpen = ref(false);
+const dialogueDialogOpen = ref(false);
+const dialogueSaving = ref(false);
+const dialogueExternalOverview = ref<ProjectExternalSyncOverview | null>(null);
+const preferredConnectorProfileId = ref("");
 const editTarget = ref<ProjectVersion | null>(null);
 const editPrefill = ref<{
   versionLabel?: string | null;
@@ -194,6 +202,85 @@ const activeVersion = computed(() => {
 const versionList = computed<ProjectVersion[]>(() =>
   (overview.value?.versions ?? []).map((entry) => entry.version),
 );
+const dialogueTotalIds = computed(() => overview.value?.dialogueTotalVersionIds ?? null);
+const dialogueCurrentVersion = computed(
+  () => selectedSummary.value?.version ?? activeVersion.value ?? null,
+);
+const dialogueRepresentatives = computed(() =>
+  versionList.value.filter((version) => dialogueTotalIds.value?.includes(version.id)),
+);
+const dialogueTotalCount = computed(() =>
+  dialogueRepresentatives.value.reduce((sum, version) => sum + (version.dialogueCount ?? 0), 0),
+);
+const dialogueMissingRepresentatives = computed(() =>
+  dialogueRepresentatives.value.filter((version) => version.dialogueCount === null),
+);
+const dialogueWorks = computed(() => {
+  const external = dialogueExternalOverview.value;
+  if (!external || external.projectId !== projectId.value) return {};
+  const syncByVersion = new Map(external.versions.map((row) => [row.projectVersionId, row]));
+  const works: Record<string, { id: string; label: string }> = {};
+  for (const version of versionList.value) {
+    const work = externalVersionWork(syncByVersion.get(version.id), external.boundWork);
+    if (work) works[version.id] = work;
+  }
+  return works;
+});
+const dialogueTileTooltip = computed(() => {
+  const current = dialogueCurrentVersion.value;
+  if (dialogueTotalIds.value === null) {
+    return current
+      ? `当前版本「${current.versionLabel}」：${current.dialogueCount === null ? "尚未测量" : `${current.dialogueCount.toLocaleString()} 条`}`
+      : "未设当前版本";
+  }
+  const lines = [
+    `当前发行包（${current?.versionLabel ?? "未选"}）：${current?.dialogueCount !== null && current?.dialogueCount !== undefined ? `${current.dialogueCount.toLocaleString()} 条` : "尚未测量"}`,
+    `已选合计${dialogueMissingRepresentatives.value.length ? "（已知小计）" : ""}：${dialogueTotalCount.value.toLocaleString()} 条（${dialogueRepresentatives.value.length} 个代表包）`,
+  ];
+  const bound = new Map<string, { label: string; total: number }>();
+  let unboundTotal = 0;
+  let unboundCount = 0;
+  for (const version of dialogueRepresentatives.value) {
+    const work = dialogueWorks.value[version.id];
+    if (work) {
+      const entry = bound.get(work.id) ?? { label: work.label, total: 0 };
+      entry.total += version.dialogueCount ?? 0;
+      bound.set(work.id, entry);
+    } else {
+      unboundTotal += version.dialogueCount ?? 0;
+      unboundCount += 1;
+    }
+  }
+  const groupEntries = [...bound.values()];
+  if (unboundCount) groupEntries.push({ label: "未绑定作品", total: unboundTotal });
+  if (groupEntries.length > 1) {
+    lines.push(`按作品：${groupEntries.map((item) => `${item.label} ${item.total.toLocaleString()} 条`).join(" / ")}`);
+  }
+  if (dialogueMissingRepresentatives.value.length) {
+    lines.push(`未测版本：${dialogueMissingRepresentatives.value.map((version) => version.versionLabel).join("、")}`);
+  }
+  return lines.join("\n");
+});
+
+// Load connector overview when the dialog opens or when total is shown without a selected version.
+watch(
+  () => ((dialogueTotalIds.value !== null || dialogueDialogOpen.value) && !selectedSummary.value ? projectId.value : ""),
+  async (id, _, onCleanup) => {
+    if (!id || dialogueExternalOverview.value?.projectId === id) return;
+    let active = true;
+    onCleanup(() => { active = false; });
+    try {
+      const profiles = await externalConnectorApi.listProfiles();
+      const profile = profiles.find((item) => item.enabled && item.isDefault)
+        ?? profiles.find((item) => item.enabled) ?? profiles.find((item) => item.isDefault) ?? profiles[0];
+      if (!active || !profile) return;
+      const external = await externalConnectorApi.getProjectSyncOverview(id, profile.id);
+      if (active) dialogueExternalOverview.value = external;
+    } catch {
+      // Connector availability does not affect local counts or saved selections.
+    }
+  },
+);
 
 const currentProjectName = computed(
   () => projects.value.find((project) => project.id === projectId.value)?.name ?? "",
@@ -301,7 +388,6 @@ async function refreshOverview(preserveNullSelection = false) {
     selectedVersionId.value = null;
     return;
   }
-  localStorage.setItem(CURRENT_PROJECT_KEY, projectId.value);
   loading.value = true;
   errorMessage.value = "";
   try {
@@ -348,6 +434,26 @@ function openCreateDialog() {
   editPrefill.value = null;
   splitInstallationTarget.value = null;
   editDialogOpen.value = true;
+}
+
+function openDialogueConfig() {
+  if (overview.value?.projectId !== projectId.value) return;
+  dialogueDialogOpen.value = true;
+}
+
+async function saveDialogueTotal(ids: string[] | null) {
+  const targetProjectId = projectId.value;
+  if (overview.value?.projectId !== targetProjectId || dialogueSaving.value) return;
+  dialogueSaving.value = true;
+  try {
+    await versionApi.setDialogueTotal(targetProjectId, ids);
+    dialogueDialogOpen.value = false;
+    if (projectId.value === targetProjectId) await loadOverview();
+  } catch (error) {
+    toast.error(describeError(error));
+  } finally {
+    dialogueSaving.value = false;
+  }
 }
 
 function openEditDialog(version: ProjectVersion) {
@@ -438,6 +544,7 @@ async function deleteVersion(summary: ProjectVersionSummary) {
   const editingThisVersion =
     selectedVersionId.value === summary.version.id && Boolean(noteEditorRef.value?.dirty);
   const noteLines: string[] = [];
+  const affectsDialogueTotal = Boolean(dialogueTotalIds.value?.includes(summary.version.id));
   if (summary.hasUnsyncedNote || editingThisVersion) {
     noteLines.push(
       "⚠️ 警告：该版本包含尚未同步到磁盘的随记内容（或未保存草稿），删除版本会连同数据库中的版本随记永久删除且无法恢复！建议先同步或复制备份后再删除。",
@@ -451,6 +558,7 @@ async function deleteVersion(summary: ProjectVersionSummary) {
   }
   const details = [
     `该版本下的 ${summary.totalCaptureCount} 张截图不会被删除，但会转为「未归属版本」。`,
+    ...(affectsDialogueTotal ? ["该版本正在参与已选对话数合计。删除后将从组成清单中移除，合计会重新计算。"] : []),
     ...noteLines,
   ].join("\n\n");
   const confirmed = window.confirm(
@@ -472,6 +580,7 @@ async function deleteVersion(summary: ProjectVersionSummary) {
         projectId.value,
         summary.version.id,
         confirmDiscardUnsyncedNote,
+        affectsDialogueTotal,
       );
     } catch (firstError) {
       const msg = describeError(firstError);
@@ -484,7 +593,7 @@ async function deleteVersion(summary: ProjectVersionSummary) {
           `${msg}\n\n确定放弃该版本的随记并永久删除版本「${summary.version.versionLabel}」吗？`,
         );
         if (!confirmMissing) return;
-        await versionApi.deleteVersion(projectId.value, summary.version.id, true);
+        await versionApi.deleteVersion(projectId.value, summary.version.id, true, affectsDialogueTotal);
       } else {
         throw firstError;
       }
@@ -705,7 +814,10 @@ async function includeAllInstallations() {
   }
 }
 
-watch(projectId, () => void loadOverview());
+watch(projectId, () => {
+  dialogueDialogOpen.value = false;
+  void loadOverview();
+});
 onMounted(() => void initialize());
 </script>
 
@@ -769,11 +881,41 @@ onMounted(() => void initialize());
             已归档体积：{{ formatArchiveBytes(overview.totalArchivedBytes) }}
           </span>
         </article>
-        <article class="metric-tile">
-          <span class="metric-label"><MessageSquare :size="14" />对话块</span>
-          <strong class="metric-value">{{ activeVersion?.dialogueCount?.toLocaleString() ?? "—" }}</strong>
-          <span class="metric-sub" :title="activeVersion?.versionLabel">
-            {{ activeVersion ? `当前版本 · ${activeVersion.versionLabel}` : "未设当前版本" }}
+        <article class="metric-tile" :title="dialogueTileTooltip">
+          <div class="metric-tile-head">
+            <span class="metric-label"><MessageSquare :size="14" />对话块</span>
+            <button
+              type="button"
+              class="metric-inline-action"
+              title="配置对话数合计"
+              aria-label="配置对话数合计"
+              :disabled="loading || dialogueSaving"
+              @click="openDialogueConfig"
+            >
+              <SlidersHorizontal :size="12" aria-hidden="true" />
+              {{ dialogueTotalIds !== null ? "调整合计" : "配置合计" }}
+            </button>
+          </div>
+          <strong class="metric-value metric-value--ratio">
+            <span>{{ dialogueCurrentVersion?.dialogueCount?.toLocaleString() ?? "—" }}</span>
+            <template v-if="dialogueTotalIds !== null">
+              <span class="metric-ratio-sep" aria-hidden="true">/</span>
+              <span class="metric-ratio-total">{{ dialogueTotalCount.toLocaleString() }}</span>
+            </template>
+          </strong>
+          <span class="metric-sub" :title="dialogueTileTooltip">
+            <template v-if="dialogueTotalIds !== null">
+              {{ dialogueCurrentVersion ? `${dialogueCurrentVersion.versionLabel} · ` : "" }}
+              <template v-if="dialogueMissingRepresentatives.length">
+                已知小计（{{ dialogueMissingRepresentatives.length }} 未测）
+              </template>
+              <template v-else>
+                合计 {{ dialogueRepresentatives.length }} 包
+              </template>
+            </template>
+            <template v-else>
+              {{ dialogueCurrentVersion ? `当前版本 · ${dialogueCurrentVersion.versionLabel}` : "未设当前版本" }}
+            </template>
           </span>
         </article>
         <article class="metric-tile">
@@ -800,12 +942,21 @@ onMounted(() => void initialize());
             @click="selectVersion(null)"
           >
             <div class="version-card-top">
-              <strong>未归属版本 / 项目安装总览</strong>
-              <span class="version-pill muted">{{ overview.unassignedCaptureCount }} 张</span>
+              <strong>项目总览</strong>
+              <span v-if="overview.unassignedCaptureCount > 0" class="version-pill muted">
+                {{ overview.unassignedCaptureCount }} 张未归属
+              </span>
+              <span v-else class="version-pill muted">安装与绑定</span>
             </div>
             <div class="version-card-meta">
-              <span>已归档 <strong class="version-card-value">{{ overview.unassignedArchivedCaptureCount.toLocaleString() }}</strong> 张</span>
-              <strong class="version-card-value">{{ formatArchiveBytes(overview.unassignedArchivedBytes) }}</strong>
+              <template v-if="overview.unassignedCaptureCount > 0 || overview.unassignedArchivedCaptureCount > 0">
+                <span>未归属已归档 <strong class="version-card-value">{{ overview.unassignedArchivedCaptureCount.toLocaleString() }}</strong> 张</span>
+                <strong class="version-card-value">{{ formatArchiveBytes(overview.unassignedArchivedBytes) }}</strong>
+              </template>
+              <template v-else>
+                <span>安装目录 <strong class="version-card-value">{{ presentInstallations.length }}</strong> 个</span>
+                <span>无未归属截图</span>
+              </template>
             </div>
           </button>
 
@@ -1315,15 +1466,18 @@ onMounted(() => void initialize());
                 <div>
                   <h3>外部连接器同步（可选）</h3>
                   <p class="card-desc">
-                    仅在手动操作时向已启用的外部服务推送脱敏游玩快照（版本号、脚本版本、对话总数、有效游玩时长与纯文本随记）；不上传任何本地图片或绝对路径。
+                    仅在手动推送时发送本版本的脱敏游玩指标与纯文本随记，不上传本地图片或绝对路径。
                   </p>
                 </div>
               </div>
               <ExternalSyncPanel
+                v-model:preferred-profile-id="preferredConnectorProfileId"
                 :project-id="projectId"
                 :project-name="currentProjectName"
                 :project-version-id="selectedSummary.version.id"
                 :version-label="selectedSummary.version.versionLabel"
+                @sync-overview="dialogueExternalOverview = $event"
+                @open-project-binding="selectVersion(null)"
               />
             </section>
           </template>
@@ -1331,13 +1485,14 @@ onMounted(() => void initialize());
           <template v-else>
             <header class="detail-header">
               <div>
-                <h2>未归属版本与项目安装总览</h2>
+                <h2>项目总览</h2>
                 <p class="detail-uuid">
-                  升级前的历史截图或共享截图目录中无法自动判定的图片统一归在这里，可直接一键归属或到「截图」页按需拆分。
+                  管理项目默认远端作品绑定、本机安装目录，以及尚未归属到具体版本的历史截图。
                 </p>
               </div>
               <div class="version-detail-actions">
                 <button
+                  v-if="overview.unassignedCaptureCount > 0"
                   type="button"
                   class="secondary-action compact-action"
                   @click="jumpToScreenshots('unassigned')"
@@ -1346,6 +1501,23 @@ onMounted(() => void initialize());
                 </button>
               </div>
             </header>
+
+            <section class="detail-card">
+              <div class="detail-card-head">
+                <div>
+                  <h3>外部作品默认绑定（可选）</h3>
+                  <p class="card-desc">
+                    绑在项目上，新建版本自动沿用；遇到改名续作或独立重制条目时，可在单个版本内单独指定目标。
+                  </p>
+                </div>
+              </div>
+              <ProjectExternalBindingPanel
+                v-model:preferred-profile-id="preferredConnectorProfileId"
+                :project-id="projectId"
+                :project-name="currentProjectName"
+                @sync-overview="dialogueExternalOverview = $event"
+              />
+            </section>
 
             <section
               v-if="overview.unassignedCaptureCount > 0"
@@ -1583,7 +1755,18 @@ onMounted(() => void initialize());
       :project-id="projectId"
       :version="editTarget"
       :prefill="editPrefill"
+      :dialogue-representatives="dialogueRepresentatives"
       @saved="onVersionSaved"
+    />
+
+    <DialogueTotalDialog
+      v-model:open="dialogueDialogOpen"
+      :versions="versionList"
+      :current-version="dialogueCurrentVersion"
+      :selected-ids="dialogueTotalIds"
+      :works="dialogueWorks"
+      :saving="dialogueSaving"
+      @save="saveDialogueTotal"
     />
 
     <InstallationRemovalDialog
@@ -1665,6 +1848,55 @@ onMounted(() => void initialize());
   border: 1px solid var(--border);
   background: var(--card);
   box-shadow: var(--card-shadow);
+}
+
+.metric-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.metric-inline-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--secondary) 75%, transparent);
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+
+.metric-inline-action:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, var(--secondary));
+  color: var(--accent);
+}
+
+.metric-inline-action:disabled {
+  opacity: 0.5;
+}
+
+.metric-value--ratio {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-ratio-sep {
+  color: var(--muted-foreground);
+  font-size: 0.82em;
+  font-weight: 500;
+}
+
+.metric-ratio-total {
+  color: var(--accent);
 }
 
 .metric-label {

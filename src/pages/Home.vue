@@ -36,6 +36,7 @@ import {
   type ProjectOverviewSummary,
 } from "@/lib/capture-api";
 import type { PlaySessionUpdatedEvent } from "@/lib/play-session-api";
+import { clearCurrentProject, CURRENT_PROJECT_KEY, rememberCurrentProject } from "@/lib/current-project";
 
 type ViewMode = "grid" | "list";
 type SortMode = "recent" | "attention" | "name" | "captures" | "created" | "size";
@@ -43,7 +44,6 @@ type SortDirection = "asc" | "desc";
 
 const VIEW_STORAGE_KEY = "scene-vault.home.project-view";
 const SORT_STORAGE_KEY = "scene-vault.home.sort";
-const CURRENT_PROJECT_KEY = "scene-vault.capture.project";
 
 const router = useRouter();
 const projects = ref<ProjectOverviewSummary[]>([]);
@@ -207,6 +207,10 @@ async function initialize() {
     ]);
     if (generation !== loadGeneration) return;
     projects.value = overviews;
+    const savedId = localStorage.getItem(CURRENT_PROJECT_KEY);
+    const current = overviews.find((project) => project.projectId === savedId);
+    if (current) rememberCurrentProject({ id: current.projectId, name: current.name });
+    else clearCurrentProject();
     runtime.value = status;
     if (overviews.length) void loadArchiveUsage(generation);
     if (playtimeGeneration !== playtimeRefreshGeneration) void refreshPlaytime();
@@ -280,7 +284,7 @@ function onProjectDeleted() {
   const deletedId = deleteTarget.value?.projectId;
   deleteTarget.value = null;
   if (deletedId && localStorage.getItem(CURRENT_PROJECT_KEY) === deletedId) {
-    localStorage.removeItem(CURRENT_PROJECT_KEY);
+    clearCurrentProject();
   }
   void initialize();
 }
@@ -324,7 +328,8 @@ watch(
 );
 
 function selectProject(projectId: string) {
-  localStorage.setItem(CURRENT_PROJECT_KEY, projectId);
+  const project = projects.value.find((entry) => entry.projectId === projectId);
+  if (project) rememberCurrentProject({ id: projectId, name: project.name });
 }
 
 function openProject(projectId: string) {

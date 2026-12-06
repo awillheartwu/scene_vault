@@ -13,6 +13,22 @@ pub async fn list_play_sessions(
 }
 
 #[tauri::command]
+pub async fn list_play_history(
+    state: State<'_, AppState>,
+    input: ListPlayHistoryInput,
+) -> Result<PlayHistoryPage, AppError> {
+    play_session_service::list_history(&state.pool, input).await
+}
+
+#[tauri::command]
+pub async fn get_play_activity(
+    state: State<'_, AppState>,
+    input: PlayActivityInput,
+) -> Result<PlayActivity, AppError> {
+    play_session_service::get_activity(&state.pool, input).await
+}
+
+#[tauri::command]
 pub async fn update_play_session_idle(
     app: AppHandle,
     state: State<'_, AppState>,

@@ -64,11 +64,16 @@ pub struct VersionExternalSync {
     pub project_id: String,
     pub project_version_id: String,
     pub profile_id: String,
+    pub target_work_id: Option<String>,
+    pub target_work_slug: Option<String>,
+    pub target_work_title: Option<String>,
+    pub uses_version_work: bool,
     pub external_version_id: Option<String>,
     pub last_redirected_from_version_id: Option<String>,
     pub sv_revision: i64,
     pub pending_snapshot_json: Option<String>,
     pub pending_content_fingerprint: Option<String>,
+    pub pending_delivery_uncertain: bool,
     pub last_pushed_revision: Option<i64>,
     pub last_adopted_revision: Option<i64>,
     pub last_push_status: Option<String>,
@@ -126,6 +131,20 @@ pub struct BindProjectExternalWorkInput {
     pub external_version_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetExternalVersionTargetInput {
+    pub project_id: String,
+    pub project_version_id: String,
+    pub profile_id: String,
+    // Null work ID inherits the project default. Null version ID leaves it for the inbox.
+    pub external_work_id: Option<String>,
+    pub external_work_slug: Option<String>,
+    pub external_work_title: Option<String>,
+    pub external_version_id: Option<String>,
+    pub expected_project_default_work_id: Option<String>,
+}
+
 #[derive(Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExternalNoteScope {
@@ -149,6 +168,7 @@ pub struct PushExternalVersionInput {
     pub draft_title_original: Option<String>,
     #[serde(default)]
     pub force_new_revision: bool,
+    pub expected_content_fingerprint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,7 +218,9 @@ pub struct ExternalVersionPushPreview {
     pub is_replay: bool,
     pub next_revision: i64,
     pub will_create_draft_work: bool,
-    pub bound_work: Option<ProjectExternalBinding>,
+    pub local_version_label: String,
+    pub target_work_title: String,
+    pub uses_version_work: bool,
 }
 
 #[derive(Serialize, Deserialize)]

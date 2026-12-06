@@ -813,6 +813,10 @@ def repair_version_uuids(conn, apply):
     for old_id in skipped:
         print(f"{old_id:36}  SKIPPED (external sync identity)")
     if apply:
+        version_references = ["project_version_installations", "capture_items", "capture_sessions", "project_notes",
+                              "play_sessions", "version_external_syncs"]
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_dialogue_total_versions'").fetchone():
+            version_references.append("project_dialogue_total_versions")
         for candidate in candidates:
             old_id, new_id = candidate["old_id"], candidate["new_id"]
             original = dict(conn.execute("SELECT * FROM project_versions WHERE id = ?", (old_id,)).fetchone())
@@ -823,8 +827,7 @@ def repair_version_uuids(conn, apply):
             quoted_columns = ', '.join('"' + col.replace('"', '""') + '"' for col in columns)
             conn.execute(f"INSERT INTO project_versions ({quoted_columns}) VALUES ({', '.join('?' for _ in columns)})",
                          tuple(original[col] for col in columns))
-            for table in ("project_version_installations", "capture_items", "capture_sessions", "project_notes",
-                          "play_sessions", "version_external_syncs"):
+            for table in version_references:
                 conn.execute(f"UPDATE {table} SET project_version_id = ? WHERE project_version_id = ?", (new_id, old_id))
             conn.execute("DELETE FROM project_versions WHERE id = ?", (old_id,))
             if active:

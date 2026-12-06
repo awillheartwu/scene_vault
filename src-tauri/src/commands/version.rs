@@ -19,6 +19,14 @@ pub async fn create_project_version(
 }
 
 #[tauri::command]
+pub async fn set_project_dialogue_total(
+    state: State<'_, AppState>,
+    input: SetProjectDialogueTotalInput,
+) -> Result<(), AppError> {
+    project_version_service::set_dialogue_total(&state.pool, input).await
+}
+
+#[tauri::command]
 pub async fn update_project_version(
     state: State<'_, AppState>,
     input: UpdateProjectVersionInput,
