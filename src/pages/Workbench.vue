@@ -1588,7 +1588,8 @@ onBeforeUnmount(() => {
                 :key="issue.kind"
                 class="file-state-chip"
                 :data-state="issue.state"
-              >{{ issue.label }}</span>
+                :title="issue.label"
+              >{{ issue.shortLabel }}</span>
             </span>
           </button>
           <div v-if="!items.length && !loading" class="workbench-empty">该角色名下还没有截图。</div>

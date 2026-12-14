@@ -638,7 +638,8 @@ onBeforeUnmount(() => {
               :key="issue.kind"
               class="file-state-chip"
               :data-state="issue.state"
-            >{{ issue.label }}</span>
+              :title="issue.label"
+            >{{ issue.shortLabel }}</span>
           </div>
           </button>
         </div>
@@ -954,14 +955,27 @@ onBeforeUnmount(() => {
   min-width: 0;
   flex-direction: column;
   align-items: flex-start;
+  justify-content: center;
   gap: 4px;
 }
 
 .history-status .file-state-chip {
   max-width: 100%;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-status .file-state-chip[data-state="archived_only"] {
+  padding: 0 2px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted-foreground);
   font-size: 11px;
-  white-space: normal;
+  line-height: 1.3;
 }
 
 .history-detail-heading {

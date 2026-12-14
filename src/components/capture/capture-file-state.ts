@@ -10,6 +10,7 @@ export interface CaptureFileIssue {
   kind: "source" | "target";
   state: "missing" | "replaced" | "unavailable" | "archived_only";
   label: string;
+  shortLabel: string;
 }
 
 type CaptureFileStateItem = Pick<
@@ -68,12 +69,14 @@ export function captureFileIssues(
         kind: "source",
         state: "archived_only",
         label: "已归档（原包已移除）",
+        shortLabel: "仅存归档",
       });
     } else {
       issues.push({
         kind: "source",
         state: item.sourceFileState,
         label: source,
+        shortLabel: item.sourceFileState === "replaced" ? "原图已换" : source,
       });
     }
   }
@@ -89,6 +92,7 @@ export function captureFileIssues(
       kind: "target",
       state: item.destinationFileState,
       label: destination,
+      shortLabel: item.destinationFileState === "missing" ? "归档缺失" : "归档不可用",
     });
   } else if (
     avatar &&
@@ -100,6 +104,7 @@ export function captureFileIssues(
       kind: "target",
       state: item.destinationAvatarFileState,
       label: avatar,
+      shortLabel: item.destinationAvatarFileState === "missing" ? "头像缺失" : "头像不可用",
     });
   }
   return issues;
