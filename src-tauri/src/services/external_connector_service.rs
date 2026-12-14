@@ -1289,6 +1289,8 @@ async fn send_version(
     } else {
         (version_history_id, None)
     };
+    let canonical_work_slug = trimmed(result.work_slug.as_deref());
+    let updated_at = now();
     let updated = sqlx::query(
         r#"
         UPDATE version_external_syncs
@@ -1309,16 +1311,16 @@ async fn send_version(
         "#,
     )
     .bind(&result.work_id)
-    .bind(&result.work_slug)
+    .bind(&canonical_work_slug)
     .bind(mapped_version_id)
     .bind(redirected_from_version_id)
     .bind(result.sv_revision)
     .bind(result.adopted_revision)
     .bind(&result.status)
-    .bind(now())
+    .bind(&updated_at)
     .bind(error_code)
     .bind(&collision)
-    .bind(now())
+    .bind(&updated_at)
     .bind(&input.project_version_id)
     .bind(&input.profile_id)
     .bind(revision)
@@ -1331,7 +1333,49 @@ async fn send_version(
     }
     if frozen.create_draft_work.is_some() && !prepared.preview.uses_version_work {
         sqlx::query("INSERT INTO project_external_bindings (id, project_id, profile_id, external_work_id, external_work_slug, external_work_title) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, profile_id) DO NOTHING")
-            .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&input.profile_id).bind(&result.work_id).bind(&result.work_slug).bind(&prepared.preview.target_work_title).execute(&mut *tx).await?;
+            .bind(Uuid::new_v4().to_string()).bind(&input.project_id).bind(&input.profile_id).bind(&result.work_id).bind(&canonical_work_slug).bind(&prepared.preview.target_work_title).execute(&mut *tx).await?;
+    }
+    if let Some(work_slug) = canonical_work_slug.as_deref() {
+        sqlx::query(
+            r#"
+            UPDATE project_external_bindings
+            SET external_work_slug = ?,
+                updated_at = ?
+            WHERE project_id = ?
+              AND profile_id = ?
+              AND external_work_id = ?
+              AND (external_work_slug IS NULL OR external_work_slug <> ?)
+            "#,
+        )
+        .bind(work_slug)
+        .bind(&updated_at)
+        .bind(&input.project_id)
+        .bind(&input.profile_id)
+        .bind(&result.work_id)
+        .bind(work_slug)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            UPDATE version_external_syncs
+            SET target_work_slug = ?,
+                updated_at = ?
+            WHERE project_id = ?
+              AND profile_id = ?
+              AND target_work_id = ?
+              AND project_version_id <> ?
+              AND (target_work_slug IS NULL OR target_work_slug <> ?)
+            "#,
+        )
+        .bind(work_slug)
+        .bind(&updated_at)
+        .bind(&input.project_id)
+        .bind(&input.profile_id)
+        .bind(&result.work_id)
+        .bind(&input.project_version_id)
+        .bind(work_slug)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     if let Some(message) = collision {

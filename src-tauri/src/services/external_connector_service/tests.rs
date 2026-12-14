@@ -64,13 +64,17 @@ fn target(
 }
 
 async fn set_default(pool: &SqlitePool, profile: &str, work: &str) {
+    set_default_with_slug(pool, profile, work, None).await;
+}
+
+async fn set_default_with_slug(pool: &SqlitePool, profile: &str, work: &str, slug: Option<&str>) {
     bind_project_external_work(
         pool,
         BindProjectExternalWorkInput {
             project_id: "project".into(),
             profile_id: profile.into(),
             external_work_id: work.into(),
-            external_work_slug: None,
+            external_work_slug: slug.map(str::to_owned),
             external_work_title: Some(work.into()),
             editorial_status: None,
             project_version_id: None,
@@ -82,6 +86,13 @@ async fn set_default(pool: &SqlitePool, profile: &str, work: &str) {
 }
 
 fn receiver(reply: Option<Value>) -> (String, JoinHandle<String>) {
+    receiver_with_status("200 OK", reply)
+}
+
+fn receiver_with_status(
+    status_line: &'static str,
+    reply: Option<Value>,
+) -> (String, JoinHandle<String>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
@@ -110,7 +121,7 @@ fn receiver(reply: Option<Value>) -> (String, JoinHandle<String>) {
         reader.read_exact(&mut body).unwrap();
         if let Some(reply) = reply {
             let reply = reply.to_string();
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            write!(stream, "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
         }
         String::from_utf8(body).unwrap()
     });
@@ -410,4 +421,182 @@ async fn migration_restores_only_proven_target_and_preserves_legacy_history() {
         .err()
         .unwrap();
     assert!(error.to_string().contains("无法从历史记录确认"));
+}
+
+#[tokio::test]
+async fn canonical_work_slug_syncs_project_binding_and_same_work_versions() {
+    let pool = crate::db::test_pool().await;
+    let versions = seed(&pool).await;
+    set_default_with_slug(&pool, "test", "WORK-A", Some("work-a-temp")).await;
+
+    let first = push(&versions[0], "test");
+    let mut first_receipt = inbox_receipt(&versions[0], "WORK-A", "work-a-v1");
+    first_receipt["workSlug"] = "work-a-temp".into();
+    let (url, server) = receiver(Some(first_receipt));
+    send_version(&pool, None, &first, &url, "fixture-secret")
+        .await
+        .unwrap();
+    let sent_first: Value = from_json(&server.join().unwrap()).unwrap();
+    assert_eq!(sent_first["workSlug"], "work-a-temp");
+
+    // Simulate a prior 404 retry failure with stale slug leaving pending_snapshot_json populated.
+    sqlx::query("UPDATE project_versions SET dialogue_count = 12500 WHERE id = ?")
+        .bind(&versions[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (url, server) = receiver_with_status(
+        "404 Not Found",
+        Some(serde_json::json!({ "code": "SV_WORK_NOT_FOUND" })),
+    );
+    assert!(send_version(&pool, None, &first, &url, "fixture-secret")
+        .await
+        .is_err());
+    let failed_rev2: Value = from_json(&server.join().unwrap()).unwrap();
+    assert_eq!(failed_rev2["svRevision"], 2);
+    assert_eq!(failed_rev2["workSlug"], "work-a-temp");
+
+    let second = push(&versions[1], "test");
+    set_external_version_target(&pool, target(&second, None, Some("work-a-v2")))
+        .await
+        .unwrap();
+    let mut renamed_receipt = inbox_receipt(&versions[1], "WORK-A", "work-a-v2");
+    renamed_receipt["workSlug"] = "work-a-canonical".into();
+    let (url, server) = receiver(Some(renamed_receipt));
+    send_version(&pool, None, &second, &url, "fixture-secret")
+        .await
+        .unwrap();
+    let sent_second: Value = from_json(&server.join().unwrap()).unwrap();
+    assert_eq!(sent_second["workId"], "WORK-A");
+    assert_eq!(sent_second["workSlug"], "work-a-temp");
+
+    let overview = get_project_external_sync_overview(&pool, "project", "test")
+        .await
+        .unwrap();
+    let bound = overview.bound_work.unwrap();
+    assert_eq!(bound.external_work_id, "WORK-A");
+    assert_eq!(
+        bound.external_work_slug.as_deref(),
+        Some("work-a-canonical")
+    );
+    let first_sync = overview
+        .versions
+        .iter()
+        .find(|row| row.project_version_id == versions[0])
+        .unwrap();
+    let second_sync = overview
+        .versions
+        .iter()
+        .find(|row| row.project_version_id == versions[1])
+        .unwrap();
+    assert_eq!(
+        first_sync.target_work_slug.as_deref(),
+        Some("work-a-canonical")
+    );
+    assert_eq!(
+        second_sync.target_work_slug.as_deref(),
+        Some("work-a-canonical")
+    );
+
+    // Generating a new revision for the failed historical version or the just-sent version
+    // must use the canonical slug rather than pinning the stale slug from pending_snapshot_json.
+    let first_next = preview_external_version_push(&pool, None, push(&versions[0], "test"))
+        .await
+        .unwrap();
+    assert!(!first_next.is_replay);
+    assert_eq!(first_next.next_revision, 3);
+    assert_eq!(first_next.payload["workSlug"], "work-a-canonical");
+
+    let second_next = preview_external_version_push(&pool, None, push(&versions[1], "test"))
+        .await
+        .unwrap();
+    assert!(!second_next.is_replay);
+    assert_eq!(second_next.next_revision, 2);
+    assert_eq!(second_next.payload["workSlug"], "work-a-canonical");
+
+    let unsent_preview = preview_external_version_push(&pool, None, push(&versions[2], "test"))
+        .await
+        .unwrap();
+    assert_eq!(unsent_preview.payload["workId"], "WORK-A");
+    assert_eq!(unsent_preview.payload["workSlug"], "work-a-canonical");
+
+    let new_version = crate::services::project_version_service::create_version(
+        &pool,
+        serde_json::from_value(serde_json::json!({
+            "projectId": "project", "versionLabel": "Work A next"
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let new_input = push(&new_version.id, "test");
+    let new_preview = preview_external_version_push(&pool, None, push(&new_version.id, "test"))
+        .await
+        .unwrap();
+    assert_eq!(new_preview.payload["workId"], "WORK-A");
+    assert_eq!(new_preview.payload["workSlug"], "work-a-canonical");
+
+    let mut new_receipt = inbox_receipt(&new_version.id, "WORK-A", "work-a-v3");
+    new_receipt["workSlug"] = "work-a-canonical".into();
+    let (url, server) = receiver(Some(new_receipt));
+    send_version(&pool, None, &new_input, &url, "fixture-secret")
+        .await
+        .unwrap();
+    let sent_new: Value = from_json(&server.join().unwrap()).unwrap();
+    assert_eq!(sent_new["workId"], "WORK-A");
+    assert_eq!(sent_new["workSlug"], "work-a-canonical");
+}
+
+#[tokio::test]
+async fn exception_work_slug_rename_preserves_project_default_slug() {
+    let pool = crate::db::test_pool().await;
+    let versions = seed(&pool).await;
+    set_default_with_slug(&pool, "test", "WORK-A", Some("work-a")).await;
+
+    let exception = push(&versions[2], "test");
+    let mut exception_target = target(&exception, Some("WORK-B"), Some("work-b-v1"));
+    exception_target.external_work_slug = Some("work-b".into());
+    set_external_version_target(&pool, exception_target)
+        .await
+        .unwrap();
+
+    let mut receipt = inbox_receipt(&versions[2], "WORK-B", "work-b-v1");
+    receipt["workSlug"] = "work-b-new".into();
+    let (url, server) = receiver(Some(receipt));
+    send_version(&pool, None, &exception, &url, "fixture-secret")
+        .await
+        .unwrap();
+    let sent: Value = from_json(&server.join().unwrap()).unwrap();
+    assert_eq!(sent["workId"], "WORK-B");
+    assert_eq!(sent["workSlug"], "work-b");
+
+    let overview = get_project_external_sync_overview(&pool, "project", "test")
+        .await
+        .unwrap();
+    let bound = overview.bound_work.unwrap();
+    assert_eq!(bound.external_work_id, "WORK-A");
+    assert_eq!(bound.external_work_slug.as_deref(), Some("work-a"));
+
+    let exception_sync = overview
+        .versions
+        .iter()
+        .find(|row| row.project_version_id == versions[2])
+        .unwrap();
+    assert_eq!(exception_sync.target_work_id.as_deref(), Some("WORK-B"));
+    assert_eq!(
+        exception_sync.target_work_slug.as_deref(),
+        Some("work-b-new")
+    );
+
+    let default_preview = preview_external_version_push(&pool, None, push(&versions[0], "test"))
+        .await
+        .unwrap();
+    assert_eq!(default_preview.payload["workId"], "WORK-A");
+    assert_eq!(default_preview.payload["workSlug"], "work-a");
+
+    let exception_next = preview_external_version_push(&pool, None, push(&versions[2], "test"))
+        .await
+        .unwrap();
+    assert_eq!(exception_next.payload["workId"], "WORK-B");
+    assert_eq!(exception_next.payload["workSlug"], "work-b-new");
 }
