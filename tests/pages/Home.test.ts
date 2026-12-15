@@ -41,8 +41,8 @@ enableAutoUnmount(afterEach);
 
 const projects: ProjectOverviewSummary[] = [
   {
-    projectId: "project-bad",
-    name: "BAD",
+    projectId: "project-alpha",
+    name: "Alpha Project",
     totalEffectivePlaySeconds: null,
     externalBindingSummary: null,
     description: "Main capture project",
@@ -63,12 +63,12 @@ const projects: ProjectOverviewSummary[] = [
     archiveOutputFormat: "jpeg",
     archiveOutputQuality: 100,
     lastActivityAt: "2026-08-08T04:36:00Z",
-    latestCaptureItemId: "capture-bad",
+    latestCaptureItemId: "capture-alpha",
     coverCaptureItemId: null,
   },
   {
-    projectId: "project-summer",
-    name: "Summer Heat",
+    projectId: "project-gamma",
+    name: "Gamma Quest",
     totalEffectivePlaySeconds: null,
     externalBindingSummary: null,
     description: null,
@@ -89,12 +89,12 @@ const projects: ProjectOverviewSummary[] = [
     archiveOutputFormat: "png",
     archiveOutputQuality: 90,
     lastActivityAt: "2026-08-07T23:10:00Z",
-    latestCaptureItemId: "capture-summer",
+    latestCaptureItemId: "capture-gamma",
     coverCaptureItemId: null,
   },
   {
-    projectId: "project-eternum",
-    name: "Eternum",
+    projectId: "project-beta",
+    name: "Beta Story",
     totalEffectivePlaySeconds: null,
     externalBindingSummary: null,
     description: null,
@@ -123,7 +123,7 @@ const projects: ProjectOverviewSummary[] = [
 // Deliberately differ from the recorded capture counts and source sizes.
 const archiveUsages: ProjectArchiveUsage[] = [
   {
-    projectId: "project-bad",
+    projectId: "project-alpha",
     state: "ready",
     mainImageCount: 5,
     avatarImageCount: 2,
@@ -132,7 +132,7 @@ const archiveUsages: ProjectArchiveUsage[] = [
     message: null,
   },
   {
-    projectId: "project-summer",
+    projectId: "project-gamma",
     state: "ready",
     mainImageCount: 9,
     avatarImageCount: 1,
@@ -141,7 +141,7 @@ const archiveUsages: ProjectArchiveUsage[] = [
     message: null,
   },
   {
-    projectId: "project-eternum",
+    projectId: "project-beta",
     state: "unconfigured",
     mainImageCount: null,
     avatarImageCount: null,
@@ -221,7 +221,7 @@ describe("Home project library", () => {
     const wrapper = mount(Home);
     await flushPromises();
 
-    expect(projectNames(wrapper)).toEqual(["BAD", "Summer Heat", "Eternum"]);
+    expect(projectNames(wrapper)).toEqual(["Alpha Project", "Gamma Quest", "Beta Story"]);
     expect(wrapper.text()).toContain("待分类 3");
     expect(wrapper.text()).toContain("全部已归档");
 
@@ -266,7 +266,7 @@ describe("Home project library", () => {
     const reopened = mount(Home);
     await flushPromises();
     expect(reopened.get('[aria-label="列表视图"]').attributes("aria-pressed")).toBe("true");
-    expect(projectNames(reopened)).toEqual(["BAD", "Summer Heat", "Eternum"]);
+    expect(projectNames(reopened)).toEqual(["Alpha Project", "Gamma Quest", "Beta Story"]);
   });
 
   it.each(["grid", "list"])("launches a supported game from the %s view", async (view) => {
@@ -277,19 +277,19 @@ describe("Home project library", () => {
     ]);
     launchGameMock.mockResolvedValue({
       integrationId: "install-1",
-      engineRoot: "D:\\Games\\BAD",
-      executable: "D:\\Games\\BAD\\BAD.exe",
-      gameName: "BAD",
+      engineRoot: "D:\\Games\\Alpha",
+      executable: "D:\\Games\\Alpha\\Alpha.exe",
+      gameName: "Alpha Project",
     });
 
     const wrapper = mount(Home);
     await flushPromises();
 
-    expect(wrapper.get('button[aria-label="启动游戏 Summer Heat"]').attributes("disabled"))
+    expect(wrapper.get('button[aria-label="启动游戏 Gamma Quest"]').attributes("disabled"))
       .toBeDefined();
-    await wrapper.get('button[aria-label="启动游戏 BAD"]').trigger("click");
+    await wrapper.get('button[aria-label="启动游戏 Alpha Project"]').trigger("click");
     await flushPromises();
-    expect(launchGameMock).toHaveBeenCalledWith("project-bad");
+    expect(launchGameMock).toHaveBeenCalledWith("project-alpha");
   });
 
   it.each(["captures", "size"] as const)(
@@ -341,12 +341,12 @@ describe("Home project library", () => {
     await flushPromises();
 
     await wrapper.get('[aria-label="项目排序"] select').setValue("created");
-    expect(projectNames(wrapper)).toEqual(["Eternum", "Summer Heat", "BAD"]);
+    expect(projectNames(wrapper)).toEqual(["Beta Story", "Gamma Quest", "Alpha Project"]);
     await wrapper.get('[aria-label="当前倒序，点击切换为正序"]').trigger("click");
-    expect(projectNames(wrapper)).toEqual(["BAD", "Summer Heat", "Eternum"]);
+    expect(projectNames(wrapper)).toEqual(["Alpha Project", "Gamma Quest", "Beta Story"]);
 
     await wrapper.get('[aria-label="项目排序"] select').setValue("attention");
-    expect(projectNames(wrapper)).toEqual(["Summer Heat", "BAD", "Eternum"]);
+    expect(projectNames(wrapper)).toEqual(["Gamma Quest", "Alpha Project", "Beta Story"]);
   });
 
   it("prefers the pinned project cover over the latest capture", async () => {
@@ -366,7 +366,7 @@ describe("Home project library", () => {
     await flushPromises();
 
     expect(wrapper.get(".thumb-stub").attributes("data-item")).toBe("capture-cover");
-    expect(wrapper.find('[data-item="capture-bad"]').exists()).toBe(false);
+    expect(wrapper.find('[data-item="capture-alpha"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
@@ -374,15 +374,15 @@ describe("Home project library", () => {
     const wrapper = mount(Home);
     await flushPromises();
 
-    await wrapper.get('input[type="search"]').setValue("  SUMMER  ");
+    await wrapper.get('input[type="search"]').setValue("  GAMMA  ");
 
-    expect(projectNames(wrapper)).toEqual(["Summer Heat"]);
+    expect(projectNames(wrapper)).toEqual(["Gamma Quest"]);
     await wrapper.get('input[type="search"]').setValue("main capture");
-    expect(projectNames(wrapper)).toEqual(["BAD"]);
+    expect(projectNames(wrapper)).toEqual(["Alpha Project"]);
     await wrapper.get('input[type="search"]').setValue("no matching project");
     expect(projectNames(wrapper)).toEqual([]);
     await wrapper.get('input[type="search"]').setValue("");
-    expect(projectNames(wrapper)).toEqual(["BAD", "Summer Heat", "Eternum"]);
+    expect(projectNames(wrapper)).toEqual(["Alpha Project", "Gamma Quest", "Beta Story"]);
 
     wrapper.unmount();
   });
@@ -392,12 +392,12 @@ describe("Home project library", () => {
     const wrapper = mount(Home);
     await flushPromises();
 
-    await wrapper.get('button[aria-label="打开项目：BAD"]').trigger("click");
-    expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-bad");
+    await wrapper.get('button[aria-label="打开项目：Alpha Project"]').trigger("click");
+    expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-alpha");
     expect(push).toHaveBeenCalledWith("/capture");
 
-    await wrapper.get('button[aria-label="继续捕获 Summer Heat"]').trigger("click");
-    expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-summer");
+    await wrapper.get('button[aria-label="继续捕获 Gamma Quest"]').trigger("click");
+    expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-gamma");
     expect(push).toHaveBeenCalledWith("/capture");
 
     wrapper.unmount();
@@ -430,7 +430,7 @@ describe("Home project library", () => {
     previousProgress(archiveUsages[0]);
     await flushPromises();
 
-    await wrapper.get('[aria-label="BAD 更多操作"]').trigger("click");
+    await wrapper.get('[aria-label="Alpha Project 更多操作"]').trigger("click");
     await flushPromises();
     menuItem("重命名").click();
     await flushPromises();
@@ -445,9 +445,9 @@ describe("Home project library", () => {
     );
     await flushPromises();
 
-    expect(api.renameProject).toHaveBeenCalledWith("project-bad", "Renamed");
+    expect(api.renameProject).toHaveBeenCalledWith("project-alpha", "Renamed");
     expect(api.listProjectOverviews).toHaveBeenCalledTimes(2);
-    expect(projectNames(wrapper)).toEqual(["Renamed", "Summer Heat", "Eternum"]);
+    expect(projectNames(wrapper)).toEqual(["Renamed", "Gamma Quest", "Beta Story"]);
     expect(document.body.querySelector('[role="dialog"][aria-label="重命名项目"]')).toBeNull();
     expect(api.cancelProjectArchiveUsage).toHaveBeenCalledTimes(1);
     expect(api.cancelProjectArchiveUsage).toHaveBeenCalledWith(previousId);
@@ -473,16 +473,16 @@ describe("Home project library", () => {
   });
 
   it("deletes a project after previewing what will be removed", async () => {
-    localStorage.setItem("scene-vault.capture.project", "project-bad");
+    localStorage.setItem("scene-vault.capture.project", "project-alpha");
     const wrapper = mount(Home);
     await flushPromises();
 
-    await wrapper.get('[aria-label="BAD 更多操作"]').trigger("click");
+    await wrapper.get('[aria-label="Alpha Project 更多操作"]').trigger("click");
     await flushPromises();
     menuItem("删除项目").click();
     await flushPromises();
 
-    expect(api.previewProjectDelete).toHaveBeenCalledWith("project-bad");
+    expect(api.previewProjectDelete).toHaveBeenCalledWith("project-alpha");
     const dialog = document.body.querySelector('[role="dialog"][aria-label="删除项目"]');
     expect(dialog).toBeTruthy();
     expect(dialog!.textContent).toContain("12 张截图记录");
@@ -494,9 +494,9 @@ describe("Home project library", () => {
     (dialog!.querySelector(".danger-action") as HTMLButtonElement).click();
     await flushPromises();
 
-    expect(api.deleteProject).toHaveBeenCalledWith("project-bad");
+    expect(api.deleteProject).toHaveBeenCalledWith("project-alpha");
     expect(localStorage.getItem("scene-vault.capture.project")).toBeNull();
-    expect(projectNames(wrapper)).toEqual(["Summer Heat", "Eternum"]);
+    expect(projectNames(wrapper)).toEqual(["Gamma Quest", "Beta Story"]);
     expect(document.body.querySelector('[role="dialog"][aria-label="删除项目"]')).toBeNull();
 
     wrapper.unmount();
@@ -507,10 +507,10 @@ describe("Home project library", () => {
     await flushPromises();
 
     await wrapper.get('[aria-label="项目排序"] select').setValue("name");
-    expect(projectNames(wrapper)).toEqual(["BAD", "Eternum", "Summer Heat"]);
+    expect(projectNames(wrapper)).toEqual(["Alpha Project", "Beta Story", "Gamma Quest"]);
 
     await wrapper.get('[aria-label="当前正序，点击切换为倒序"]').trigger("click");
-    expect(projectNames(wrapper)).toEqual(["Summer Heat", "Eternum", "BAD"]);
+    expect(projectNames(wrapper)).toEqual(["Gamma Quest", "Beta Story", "Alpha Project"]);
     expect(localStorage.getItem("scene-vault.home.sort")).toBe("name");
     expect(localStorage.getItem("scene-vault.home.sort-direction")).toBe("desc");
 
@@ -619,14 +619,14 @@ describe("Home project context menu", () => {
     expect(push).not.toHaveBeenCalled();
     menuItem("查看人物页").click();
     await flushPromises();
-    expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-bad");
+    expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-alpha");
     expect(push).toHaveBeenLastCalledWith("/workbench");
 
     await wrapper.findAllComponents(ProjectHomeCard)[1].trigger("contextmenu", { clientX: 140, clientY: 80 });
     await flushPromises();
     menuItem("打开捕获页").click();
     await flushPromises();
-    expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-summer");
+    expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-gamma");
     expect(push).toHaveBeenLastCalledWith("/capture");
     wrapper.unmount();
   });
@@ -635,14 +635,14 @@ describe("Home project context menu", () => {
     const wrapper = mount(Home);
     await flushPromises();
 
-    await wrapper.get('button[aria-label="打开项目：BAD"]').trigger("contextmenu", { clientX: 140, clientY: 80 });
+    await wrapper.get('button[aria-label="打开项目：Alpha Project"]').trigger("contextmenu", { clientX: 140, clientY: 80 });
     await flushPromises();
     expect(document.body.querySelector('[role="menu"]')).not.toBeNull();
     closeMenu();
     await flushPromises();
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
 
-    await wrapper.get('button[aria-label="继续捕获 BAD"]').trigger("contextmenu", { clientX: 140, clientY: 80 });
+    await wrapper.get('button[aria-label="继续捕获 Alpha Project"]').trigger("contextmenu", { clientX: 140, clientY: 80 });
     await flushPromises();
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
     wrapper.unmount();
@@ -686,7 +686,7 @@ describe("Home project context menu", () => {
     closeMenu();
     await flushPromises();
 
-    await wrapper.get('[aria-label="BAD 更多操作"]').trigger("contextmenu", { clientX: 140, clientY: 80 });
+    await wrapper.get('[aria-label="Alpha Project 更多操作"]').trigger("contextmenu", { clientX: 140, clientY: 80 });
     await flushPromises();
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
     wrapper.unmount();

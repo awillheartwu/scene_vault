@@ -93,7 +93,7 @@ import ProjectSelect from "@/components/project/ProjectSelect.vue";
 
 const project = {
   id: "project-1",
-  name: "Love & Jealousy",
+  name: "Sample Story",
   description: null,
   coverAssetId: null,
   coverCaptureItemId: null,

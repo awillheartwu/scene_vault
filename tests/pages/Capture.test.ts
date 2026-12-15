@@ -107,7 +107,7 @@ import { toast } from "@/lib/toast";
 
 const project = {
   id: "project-1",
-  name: "Love & Jealousy",
+  name: "Sample Story",
   description: null,
   coverAssetId: null,
   coverCaptureItemId: null,
@@ -1814,7 +1814,7 @@ describe("Capture quick-label flow", () => {
     api.listSourceDirectories.mockResolvedValue([
       { id: "dir-1", projectId: project.id, directory: "D:\\Game", enabled: true, createdAt: "" },
     ]);
-    api.startSession.mockResolvedValue({ session, stoppedProjects: ["BAD"] });
+    api.startSession.mockResolvedValue({ session, stoppedProjects: ["Alpha Project"] });
 
     const wrapper = mount(Capture);
     await flushPromises();

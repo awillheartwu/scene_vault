@@ -331,8 +331,8 @@ class AutoHideScreenshotTests(unittest.TestCase):
         self.assertTrue(document["uiSuppressionApplied"])
 
     def test_game_names_cannot_shadow_bridge_modules_or_builtins(self):
-        # Strong Desire defines `all`; Artemis defines `time`, `os`, `json`,
-        # and `io`. None of those store names may break the bridge.
+        # Some games define `all` as a Character, or `time`, `os`, `json`,
+        # and `io` as store variables. None of those store names may break the bridge.
         for name, value in (
             ("all", None),
             ("time", 4),
