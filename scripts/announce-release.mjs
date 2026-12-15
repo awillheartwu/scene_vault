@@ -137,12 +137,26 @@ function httpUrl(value, label) {
   return url;
 }
 
-function validatePublishUrl(value) {
+function isPrivateLanIpv4(hostname, rawUrl) {
+  const match = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return false;
+  const octets = match.slice(1).map((part) => Number(part));
+  if (octets.some((n, i) => String(n) !== match[i + 1] || n < 0 || n > 255)) return false;
+  const isRfc1918 = octets[0] === 10
+    || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
+    || (octets[0] === 192 && octets[1] === 168);
+  if (!isRfc1918) return false;
+  const escaped = hostname.replaceAll('.', '\\.');
+  return new RegExp(`^http://${escaped}(?::\\d+)?(?:/|$)`, 'i').test(rawUrl);
+}
+
+function validatePublishUrl(value, allowInsecureHttp = false) {
   const parsed = httpUrl(value, 'Publish base URL');
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
     && /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(value);
-  if (parsed.protocol !== 'https:' && !loopback) {
-    throw new Error('Publish API URL requires HTTPS except for HTTP on localhost, 127.0.0.1 or [::1].');
+  const privateLan = isPrivateLanIpv4(parsed.hostname, value);
+  if (parsed.protocol !== 'https:' && !loopback && !privateLan && !allowInsecureHttp) {
+    throw new Error('Publish API URL requires HTTPS except for HTTP on loopback, private LAN IPv4, or with --allow-insecure-http.');
   }
   const hostname = parsed.hostname.replace(/\.+$/, '');
   if (hostname === 'github.com' || hostname.endsWith('.github.com')) {
@@ -215,6 +229,7 @@ async function main() {
     'published-at': { type: 'string' },
     'check-release': { type: 'boolean' },
     'no-building-note': { type: 'boolean' },
+    'allow-insecure-http': { type: 'boolean' },
     silent: { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   } });
@@ -229,6 +244,7 @@ async function main() {
   --published-at <iso>      ISO 8601 timestamp (default: git tag time if present, else omitted)
   --check-release           Verify public release URL returns HTTP 2xx before sending
   --no-building-note        Omit the default "404 means CI is still building" note
+  --allow-insecure-http     Allow plain HTTP publish URLs on custom non-HTTPS hosts
   --silent                  Suppress default role mention (sends mentionRole: null)
   --help, -h                Show help
 Environment: DISCORD_PUBLISH_URL or RELEASE_PUBLISH_URL;
@@ -299,7 +315,7 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
   const readEnv = (key) => process.env[key]?.trim() || localEnv[key] || '';
   const base = readEnv('DISCORD_PUBLISH_URL') || readEnv('RELEASE_PUBLISH_URL');
   const baseUrl = base.replace(/\/+$/, '');
-  if (base) validatePublishUrl(baseUrl);
+  if (base) validatePublishUrl(baseUrl, Boolean(values['allow-insecure-http']));
   if (values['dry-run']) {
     output(JSON.stringify(payload, null, 2));
     return;

@@ -32,13 +32,23 @@ test('rejects insecure publish endpoints before preview or POST without exposing
   }
 });
 
-test('allows HTTPS and explicit loopback HTTP with ports and paths', () => {
-  for (const base of ['https://example.com', 'http://localhost:8080/dev',
-    'http://127.0.0.1:8080/dev', 'http://[::1]:8080/dev']) {
+test('allows HTTPS, loopback, private LAN IPv4 HTTP, and explicit --allow-insecure-http', () => {
+  for (const base of [
+    'https://example.com',
+    'http://localhost:8080/dev',
+    'http://127.0.0.1:8080/dev',
+    'http://[::1]:8080/dev',
+    'http://192.168.0.2:8080/dev',
+    'http://10.0.0.2:8080',
+    'http://172.16.0.2:8080',
+  ]) {
     const result = announce(base);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Published/);
   }
+  const optedIn = announce('http://nas.local:8080', ['--allow-insecure-http']);
+  assert.equal(optedIn.status, 0, optedIn.stderr);
+  assert.match(optedIn.stdout, /Published/);
 });
 
 test('rejects query and fragment delimiters in explicit and configured public links', () => {
