@@ -158,9 +158,12 @@ async fn exception_success_preserves_default_and_every_payload_stays_per_release
     set_external_version_target(&pool, target(&sequel, Some("WORK-B"), Some("work-b-old")))
         .await
         .unwrap();
-    set_external_version_target(&pool, target(&sequel, Some("WORK-B"), Some("work-b-current")))
-        .await
-        .unwrap();
+    set_external_version_target(
+        &pool,
+        target(&sequel, Some("WORK-B"), Some("work-b-current")),
+    )
+    .await
+    .unwrap();
     let mut stale = push(&versions[2], "test");
     stale.expected_content_fingerprint = Some(initial_preview.content_fingerprint);
     let error = send_version(&pool, None, &stale, "http://127.0.0.1:9", "fixture-secret")
@@ -181,7 +184,11 @@ async fn exception_success_preserves_default_and_every_payload_stays_per_release
         assert_eq!(preview.payload["workId"], work);
         assert_eq!(preview.uses_version_work, idx == 2);
     }
-    let (url, server) = receiver(Some(inbox_receipt(&versions[2], "WORK-B", "work-b-current")));
+    let (url, server) = receiver(Some(inbox_receipt(
+        &versions[2],
+        "WORK-B",
+        "work-b-current",
+    )));
     send_version(&pool, None, &sequel, &url, "fixture-secret")
         .await
         .unwrap();
@@ -192,14 +199,19 @@ async fn exception_success_preserves_default_and_every_payload_stays_per_release
         .await
         .unwrap();
     assert_eq!(overview.bound_work.unwrap().external_work_id, "WORK-A");
-    assert_eq!(overview.versions[0].target_work_id.as_deref(), Some("WORK-B"));
+    assert_eq!(
+        overview.versions[0].target_work_id.as_deref(),
+        Some("WORK-B")
+    );
     assert_eq!(
         overview.versions[0].external_version_id.as_deref(),
         Some("work-b-current")
     );
-    assert!(set_external_version_target(&pool, target(&sequel, None, None))
-        .await
-        .is_err());
+    assert!(
+        set_external_version_target(&pool, target(&sequel, None, None))
+            .await
+            .is_err()
+    );
 
     let new_version = crate::services::project_version_service::create_version(
         &pool,
@@ -338,9 +350,10 @@ async fn conflicts_include_other_projects_and_known_redirects_and_are_profile_sc
         .unwrap();
     server.join().unwrap();
     for id in ["canonical-id", "old-id"] {
-        let error = set_external_version_target(&pool, target(&translation, Some("WORK-A"), Some(id)))
-            .await
-            .unwrap_err();
+        let error =
+            set_external_version_target(&pool, target(&translation, Some("WORK-A"), Some(id)))
+                .await
+                .unwrap_err();
         assert!(error.to_string().contains("累计时长"));
         assert!(error.to_string().contains("安装目录"));
     }
@@ -358,9 +371,12 @@ async fn conflicts_include_other_projects_and_known_redirects_and_are_profile_sc
     assert!(error.to_string().contains("累计时长"));
 
     let prod = push(&versions[0], "prod");
-    set_external_version_target(&pool, target(&prod, Some("PROD-WORK-A"), Some("canonical-id")))
-        .await
-        .unwrap();
+    set_external_version_target(
+        &pool,
+        target(&prod, Some("PROD-WORK-A"), Some("canonical-id")),
+    )
+    .await
+    .unwrap();
     let preview = preview_external_version_push(&pool, None, prod)
         .await
         .unwrap();
@@ -599,4 +615,47 @@ async fn exception_work_slug_rename_preserves_project_default_slug() {
         .unwrap();
     assert_eq!(exception_next.payload["workId"], "WORK-B");
     assert_eq!(exception_next.payload["workSlug"], "work-b-new");
+}
+
+#[tokio::test]
+async fn forward_unc_is_redacted_and_blocked_in_frozen_notes() {
+    let pool = crate::db::test_pool().await;
+    let versions = seed(&pool).await;
+    set_default(&pool, "test", "WORK-A").await;
+    let preview = preview_external_version_push(&pool, None, push(&versions[2], "test"))
+        .await
+        .unwrap();
+    let mut payload: ExternalVersionPayload = serde_json::from_value(preview.payload).unwrap();
+    for path in [
+        "//host/share/dir/file.png",
+        "//server/docs/note.md",
+        "//host/share",
+    ] {
+        payload.notes = Some(path.into());
+        assert!(validate_frozen_privacy(&payload).is_err());
+        payload.notes = sanitize_outbound_notes(path, &mut Vec::new());
+        assert_eq!(payload.notes.as_deref(), Some("[本地路径已脱敏]"));
+        validate_frozen_privacy(&payload).unwrap();
+    }
+    for (path, label) in [
+        ("NAS://server/private/shot.png", "NAS:"),
+        ("path://host/share/a.md", "path:"),
+        ("file://host/share/a.md", ""),
+        ("smb://host/share/a.md", ""),
+    ] {
+        payload.notes = Some(path.into());
+        assert!(validate_frozen_privacy(&payload).is_err());
+        payload.notes = sanitize_outbound_notes(path, &mut Vec::new());
+        assert_eq!(payload.notes, Some(format!("{label}[本地路径已脱敏]")));
+        validate_frozen_privacy(&payload).unwrap();
+    }
+    for url in [
+        "https://example.com/a/b",
+        "http://example.com/a/b",
+        "HTTPS://example.com/a/b",
+    ] {
+        payload.notes = sanitize_outbound_notes(url, &mut Vec::new());
+        assert_eq!(payload.notes.as_deref(), Some(url));
+        validate_frozen_privacy(&payload).unwrap();
+    }
 }

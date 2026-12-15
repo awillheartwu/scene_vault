@@ -131,7 +131,23 @@ function httpUrl(value, label) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     throw new Error(`${label} must be an HTTP(S) URL without embedded credentials.`);
   }
+  if (value.includes('?') || value.includes('#')) {
+    throw new Error(`${label} must not contain a query or fragment.`);
+  }
   return url;
+}
+
+function validatePublishUrl(value) {
+  const parsed = httpUrl(value, 'Publish base URL');
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
+    && /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(value);
+  if (parsed.protocol !== 'https:' && !loopback) {
+    throw new Error('Publish API URL requires HTTPS except for HTTP on localhost, 127.0.0.1 or [::1].');
+  }
+  const hostname = parsed.hostname.replace(/\.+$/, '');
+  if (hostname === 'github.com' || hostname.endsWith('.github.com')) {
+    throw new Error('Publish API URL must not point to GitHub; use PUBLIC_WEB_URL or --release-url for the public release link.');
+  }
 }
 
 function defaultReleaseUrl(version) {
@@ -261,10 +277,7 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
   const publicWebUrl = process.env.PUBLIC_WEB_URL?.trim() || localEnv.PUBLIC_WEB_URL;
   let releaseUrl = values['release-url'];
   if (releaseUrl === undefined && publicWebUrl) {
-    const parsed = httpUrl(publicWebUrl, 'PUBLIC_WEB_URL');
-    if (parsed.search || parsed.hash || publicWebUrl.includes('?') || publicWebUrl.includes('#')) {
-      throw new Error('PUBLIC_WEB_URL must not contain a query or fragment.');
-    }
+    httpUrl(publicWebUrl, 'PUBLIC_WEB_URL');
     const cleanBase = publicWebUrl.replace(/\/+$/, '');
     const releasePath = `/releases/tag/${version}`;
     releaseUrl = cleanBase.endsWith(releasePath) ? cleanBase : `${cleanBase}${releasePath}`;
@@ -283,20 +296,16 @@ Requires Node.js 18.3+. Run after pushing the release tag.`);
     ...(publishedAt !== undefined ? { publishedAt } : {}),
     ...(values.silent ? { mentionRole: null } : {}),
   };
+  const readEnv = (key) => process.env[key]?.trim() || localEnv[key] || '';
+  const base = readEnv('DISCORD_PUBLISH_URL') || readEnv('RELEASE_PUBLISH_URL');
+  const baseUrl = base.replace(/\/+$/, '');
+  if (base) validatePublishUrl(baseUrl);
   if (values['dry-run']) {
     output(JSON.stringify(payload, null, 2));
     return;
   }
-  const readEnv = (key) => process.env[key]?.trim() || localEnv[key] || '';
-  const base = readEnv('DISCORD_PUBLISH_URL') || readEnv('RELEASE_PUBLISH_URL');
-  const baseUrl = base.replace(/\/+$/, '');
   const token = readEnv('DISCORD_PUBLISH_TOKEN') || readEnv('RELEASE_PUBLISH_TOKEN');
   if (!baseUrl || !token) throw new Error('Publish URL and token are required (set env vars or repo-root .env.local / .env).');
-  const parsed = httpUrl(baseUrl, 'Publish base URL');
-  if (parsed.hostname === 'github.com' || parsed.hostname.endsWith('.github.com')) {
-    throw new Error('Publish API URL must not point to GitHub; use PUBLIC_WEB_URL or --release-url for the public release link.');
-  }
-  if (parsed.search || parsed.hash) throw new Error('Publish base URL must not contain a query or fragment.');
   if (values['check-release']) await checkRelease(releaseUrl);
   const response = await fetch(`${baseUrl}/api/publish/releases`, {
     method: 'POST',

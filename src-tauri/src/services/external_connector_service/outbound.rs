@@ -62,6 +62,13 @@ fn data_uri_end(text: &str) -> usize {
 }
 
 fn looks_like_posix_abs_path(rest: &str) -> bool {
+    if let Some(unc) = rest.strip_prefix("//") {
+        return unc[..span_end(unc)]
+            .split_once('/')
+            .is_some_and(|(host, share)| {
+                !host.is_empty() && !share.is_empty() && !share.starts_with('/')
+            });
+    }
     if UNIX_ROOTS.iter().any(|prefix| rest.starts_with(prefix)) {
         return true;
     }
@@ -83,6 +90,17 @@ fn looks_like_posix_abs_path(rest: &str) -> bool {
     tail.chars()
         .next()
         .is_some_and(|c| !c.is_whitespace() && !hard_delimiter(c) && c != '/')
+}
+
+fn ends_with_public_scheme(prefix: &str) -> bool {
+    let Some(before_colon) = prefix.strip_suffix(':') else {
+        return false;
+    };
+    let scheme = before_colon
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+        .next()
+        .unwrap_or_default();
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
 fn starts_new_path_or_uri(text: &str) -> bool {
@@ -186,7 +204,7 @@ pub fn sanitize_outbound_notes(text: &str, warnings: &mut Vec<String>) -> Option
         let boundary = previous.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
         let unix_boundary = boundary
             && !matches!(previous, Some('/' | '.' | '-' | '~'))
-            && !(previous == Some(':') && rest.starts_with("//"));
+            && !(rest.starts_with("//") && ends_with_public_scheme(&filtered[..cursor]));
         let bytes = rest.as_bytes();
         let drive = boundary
             && bytes.len() >= 3
