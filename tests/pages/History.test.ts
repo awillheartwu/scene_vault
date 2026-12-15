@@ -1,6 +1,14 @@
 import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+const { query, getOverview } = vi.hoisted(() => ({
+  query: {} as Record<string, string>, getOverview: vi.fn(),
+}));
+vi.mock("vue-router", () => ({ useRoute: () => ({ query }) }));
+vi.mock("@/lib/version-api", async (original) => ({
+  ...await original<typeof import("@/lib/version-api")>(), versionApi: { getOverview },
+}));
+
 const { api, engineApi, eventHandlers, listenMock } = vi.hoisted(() => {
   const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
   return {
@@ -115,6 +123,9 @@ function entry(id: string, capturedAt: string) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  delete query.version;
+  delete query.projectId;
+  getOverview.mockReset().mockResolvedValue({ versions: [] });
   engineApi.getCaptureMetadata.mockReset().mockResolvedValue(null);
   eventHandlers.clear();
   listenMock.mockImplementation(
@@ -620,4 +631,49 @@ it('keeps checked pictures when navigating to another page',async()=>{
  expect(wrapper.get('.history-reset-actions').text()).toContain('已选 1 张');
  await wrapper.get('.history-row').trigger('click');
  expect(wrapper.get('.history-reset-actions').text()).toContain('已选 2 张');wrapper.unmount();
+});
+
+describe("截图项目与版本筛选", () => {
+  it.each(["release", "unassigned"])("保留路由版本 %s", async (version) => {
+    Object.assign(query, { projectId: otherProject.id, version });
+    api.listProjects.mockResolvedValue([project, otherProject]);
+    getOverview.mockResolvedValue({ versions: [{ version: { id: "release", versionLabel: "V1" } }] });
+    const wrapper = mount(History);
+    await flushPromises();
+    expect(api.listSessions).toHaveBeenCalledTimes(1);
+    expect(api.listHistory).toHaveBeenCalledTimes(1);
+    expect(api.listHistory).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: otherProject.id,
+      projectVersionId: version === "release" ? version : null,
+      unassignedVersionOnly: version === "unassigned",
+    }));
+    wrapper.unmount();
+  });
+
+  it("晚到的旧项目筛选不会替换角色或重载列表", async () => {
+    let finish!: (rows: unknown[]) => void;
+    api.listProjects.mockResolvedValue([project, otherProject]);
+    api.listCharacters.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce([{ id: "new", name: "新角色" }]);
+    const wrapper = mount(History);
+    await flushPromises();
+    wrapper.getComponent(ProjectSelect).vm.$emit("update:modelValue", otherProject.id);
+    await flushPromises();
+    finish([{ id: "old", name: "旧角色" }]);
+    await flushPromises();
+    expect(wrapper.get(".history-filters").text()).toContain("新角色");
+    expect(wrapper.get(".history-filters").text()).not.toContain("旧角色");
+    expect(api.listHistory).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
+
+  it("没有项目时不发出筛选或列表请求", async () => {
+    api.listProjects.mockResolvedValue([]);
+    const wrapper = mount(History);
+    await flushPromises();
+    expect(api.listSessions).not.toHaveBeenCalled();
+    expect(api.listHistory).not.toHaveBeenCalled();
+    expect(wrapper.find(".history-empty").exists()).toBe(true);
+    wrapper.unmount();
+  });
 });

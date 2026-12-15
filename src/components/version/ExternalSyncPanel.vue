@@ -323,12 +323,19 @@ watch([noteScope, allowCreateDraftWork, draftTitleCn, draftTitleOriginal], () =>
 
 <template>
   <div class="external-sync-panel">
-    <div v-if="loading && !profiles.length" class="sync-state-row">
+    <div v-if="loading && !enabledProfiles.length" class="sync-state-row">
       <LoaderCircle :size="15" class="animate-spin" />
       <span>正在读取外部连接器档案…</span>
     </div>
 
-    <div v-else-if="!enabledProfiles.length" class="sync-offline-box">
+    <div v-else-if="errorMessage && !enabledProfiles.length" class="sync-error" role="alert">
+      <span>{{ errorMessage }}</span>
+      <button type="button" class="secondary-action compact-action" @click="loadProfilesAndOverview">
+        重新读取
+      </button>
+    </div>
+
+    <div v-else-if="projectId && !enabledProfiles.length" class="sync-offline-box">
       <div class="sync-offline-copy">
         <Plug :size="17" aria-hidden="true" />
         <span>当前处于纯本地离线模式；可在设置页启用外部连接器后再按版本手动推送。</span>

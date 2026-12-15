@@ -1,7 +1,8 @@
 import { flushPromises, mount, shallowMount } from "@vue/test-utils";
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("vue-router", () => ({ useRouter: () => ({ push: vi.fn() }), useRoute: () => ({ query: {} }) }));
+const registerLeave = vi.hoisted(() => vi.fn());
+vi.mock("vue-router", () => ({ onBeforeRouteLeave: registerLeave, useRouter: () => ({ push: vi.fn() }), useRoute: () => ({ query: {} }) }));
 vi.mock("@/lib/toast", () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 vi.mock("@/composables/useProjectEngineBadges", () => ({ useProjectEngineBadges: () => ({ engineVersions: {}, refreshEngineBadges: vi.fn() }) }));
 vi.mock("@/lib/version-api", async (importOriginal) => ({
@@ -28,6 +29,10 @@ vi.mock("@/lib/external-connector-api", async (importOriginal) => {
 import DialogueTotalDialog from "@/components/version/DialogueTotalDialog.vue";
 import ExternalSyncPanel from "@/components/version/ExternalSyncPanel.vue";
 import VersionEditDialog from "@/components/version/VersionEditDialog.vue";
+import ProjectExternalBindingPanel from "@/components/version/ProjectExternalBindingPanel.vue";
+import PlaySessionPanel from "@/components/version/PlaySessionPanel.vue";
+import ProjectSelect from "@/components/project/ProjectSelect.vue";
+import { playSessionApi, type PlaySession } from "@/lib/play-session-api";
 import Versions from "@/pages/Versions.vue";
 import { externalConnectorApi, externalVersionWork, type ProjectExternalSyncOverview, type VersionExternalSync } from "@/lib/external-connector-api";
 import { captureApi } from "@/lib/capture-api";
@@ -232,3 +237,85 @@ describe("版本推送目标", () => {
     }
   });
 });
+
+describe("项目与版本切换", () => {
+  it("版本页拦截未保存导航，切项目加载中及失败后不显示原概览", async () => {
+    vi.mocked(captureApi.listProjects).mockResolvedValue([
+      { id: "project", name: "A" }, { id: "next", name: "B" },
+    ] as Awaited<ReturnType<typeof captureApi.listProjects>>);
+    vi.mocked(captureApi.listSourceDirectories).mockResolvedValue([]);
+    let fail!: (error: Error) => void;
+    vi.mocked(versionApi.getOverview).mockResolvedValueOnce({
+      projectId: "project", versions: [], installations: [], dialogueTotalVersionIds: null,
+      totalArchivedCaptureCount: 0, totalArchivedBytes: 0, totalVersionCount: 0,
+      totalEffectivePlaySeconds: 0, totalIdleDeductionSeconds: 0,
+      unassignedCaptureCount: 0, unassignedArchivedCaptureCount: 0,
+      unassignedPlaySessionCount: 0, unassignedEffectivePlaySeconds: 0,
+      unassignedArchivedBytes: 0, activePlaySessionId: null, activeVersionId: null, totalRawPlaySeconds: 0,
+    }).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const confirmLeaveScope = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const wrapper = shallowMount(Versions, {
+      global: { stubs: {
+        PageHeader: { template: '<header><slot name="actions" /></header>' },
+        NoteEditorPanel: { template: "<div />", methods: { confirmLeaveScope } },
+      } },
+    });
+    try {
+      await flushPromises();
+      expect(wrapper.find(".versions-summary-strip").exists()).toBe(true);
+      expect(await registerLeave.mock.calls[0][0]()).toBe(false);
+      wrapper.getComponent(ProjectSelect).vm.$emit("update:modelValue", "next");
+      await flushPromises();
+      expect(wrapper.find(".versions-summary-strip").exists()).toBe(false);
+      fail(new Error("概览读取失败"));
+      await flushPromises();
+      expect(wrapper.text()).toContain("概览读取失败");
+      expect(wrapper.find(".versions-summary-strip").exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it("切换版本立即移除旧记录，加载失败后也不能操作旧记录", async () => {
+    let fail!: (error: Error) => void;
+    const list = vi.spyOn(playSessionApi, "listSessions").mockResolvedValueOnce([{
+      id: "old", status: "completed", trackingMode: "manual", note: "旧记录",
+      rawDurationSeconds: 120, effectiveDurationSeconds: 120, idleDeductionSeconds: 0,
+      startedAtKnown: false,
+    } as PlaySession]).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const wrapper = mount(PlaySessionPanel, {
+      props: { projectId: "project", projectVersionId: "old", versions: [] },
+    });
+    try {
+      await flushPromises();
+      expect(wrapper.get(".session-row").text()).toContain("旧记录");
+      await wrapper.setProps({ projectVersionId: "new" });
+      expect(wrapper.find(".session-row").exists()).toBe(false);
+      fail(new Error("记录读取失败"));
+      await flushPromises();
+      expect(wrapper.get(".play-error").text()).toContain("记录读取失败");
+      expect(wrapper.find(".session-actions").exists()).toBe(false);
+    } finally {
+      list.mockRestore();
+      wrapper.unmount();
+    }
+  });
+});
+
+for (const binding of [true, false]) {
+  it((binding ? "绑定" : "同步") + "档案读取失败可重试，确认空档案后才显示离线", async () => {
+    vi.mocked(externalConnectorApi.listProfiles)
+      .mockRejectedValueOnce(new Error("档案损坏")).mockResolvedValueOnce([]);
+    const props = { projectId: "project", projectName: "Game" };
+    const wrapper = binding
+      ? shallowMount(ProjectExternalBindingPanel, { props })
+      : shallowMount(ExternalSyncPanel, { props: { ...props, projectVersionId: "v1", versionLabel: "V1" } });
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toContain("档案损坏");
+    expect(wrapper.text()).not.toContain("纯本地离线");
+    await wrapper.get('[role="alert"] button').trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("纯本地离线");
+    wrapper.unmount();
+  });
+}

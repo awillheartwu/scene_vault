@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import {
   Archive,
   CheckCircle2,
@@ -89,6 +89,9 @@ const removalTarget = ref<ProjectVersionInstallationView | null>(null);
 const scanningInstallationId = ref<string | null>(null);
 const unassignedTargetVersionId = ref("");
 const noteEditorRef = ref<InstanceType<typeof NoteEditorPanel> | null>(null);
+
+onBeforeRouteLeave(async () => (await noteEditorRef.value?.confirmLeaveScope()) !== false);
+
 const intentionalUnassignedSelection = ref(false);
 
 let loadRequest = 0;
@@ -302,11 +305,10 @@ async function initialize() {
     } else {
       projectId.value = projects.value[0]?.id ?? "";
     }
-    await loadOverview();
   } catch (error) {
     errorMessage.value = describeError(error);
   } finally {
-    loading.value = false;
+    if (!projectId.value) loading.value = false;
   }
 }
 
@@ -395,7 +397,7 @@ async function refreshOverview(preserveNullSelection = false) {
       versionApi.getOverview(projectId.value),
       captureApi.listSourceDirectories(projectId.value).catch(() => []),
     ]);
-    if (request !== loadRequest) return;
+    if (request !== loadRequest || next.projectId !== projectId.value) return;
     overview.value = next;
     sourceDirs.value = nextSources;
     if (
@@ -815,9 +817,23 @@ async function includeAllInstallations() {
 }
 
 watch(projectId, () => {
+  overview.value = null;
+  sourceDirs.value = [];
+  selectedVersionId.value = null;
+  intentionalUnassignedSelection.value = false;
+  unassignedTargetVersionId.value = "";
   dialogueDialogOpen.value = false;
+  dialogueExternalOverview.value = null;
+  preferredConnectorProfileId.value = "";
+  editDialogOpen.value = false;
+  editTarget.value = null;
+  editPrefill.value = null;
+  splitInstallationTarget.value = null;
+  removalDialogOpen.value = false;
+  removalTarget.value = null;
+  scanningInstallationId.value = null;
   void loadOverview();
-});
+}, { flush: "sync" });
 onMounted(() => void initialize());
 </script>
 
@@ -867,7 +883,7 @@ onMounted(() => void initialize());
       <p>请先在「项目」页创建一个游戏项目，即可按版本记录游玩历史。</p>
     </div>
 
-    <template v-else-if="overview">
+    <template v-else-if="overview && overview.projectId === projectId">
       <div class="versions-summary-strip" aria-label="作品版本汇总">
         <article class="metric-tile">
           <span class="metric-label"><Layers :size="14" />已记录版本</span>

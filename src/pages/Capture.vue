@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onBeforeRouteLeave } from "vue-router";
 import { isOlderCapture } from "@/lib/capture-api";
 import FaceRoiSelector from '@/components/capture/FaceRoiSelector.vue';
 import CharacterAvatar from '@/components/character/CharacterAvatar.vue';
@@ -131,6 +132,9 @@ const activeVersionId = ref<string | null>(null);
 const activeVersionLabel = ref<string | null>(null);
 const versionLabelsById = ref<Record<string, string>>({});
 const noteEditorRef = ref<InstanceType<typeof NoteEditorPanel> | null>(null);
+
+onBeforeRouteLeave(async () => (await noteEditorRef.value?.confirmLeaveScope()) !== false);
+
 const versionBarRefreshKey = ref(0);
 
 async function onSelectProject(nextProjectId: string) {
@@ -2140,7 +2144,19 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="!isUltraWideLayout" v-show="rightPanelTab === 'note'" class="capture-note-pane">
+        <div
+          v-show="isUltraWideLayout || rightPanelTab === 'note'"
+          class="capture-note-pane"
+          :class="{ 'capture-side-note-rail': isUltraWideLayout }"
+          aria-label="快捷随记"
+          @focusin="rightPanelTab = 'note'"
+        >
+          <div v-if="isUltraWideLayout" class="label-panel-heading">
+            <div>
+              <span class="eyebrow">双层随记</span>
+              <h2>随记</h2>
+            </div>
+          </div>
           <NoteEditorPanel
             v-if="projectId"
             ref="noteEditorRef"
@@ -2297,28 +2313,6 @@ onBeforeUnmount(() => {
         </div>
         </div>
       </ResponsiveDetailPanel>
-
-      <aside
-        v-if="isUltraWideLayout"
-        class="capture-side-note-rail"
-        aria-label="快捷随记"
-      >
-        <div class="label-panel-heading">
-          <div>
-            <span class="eyebrow">双层随记</span>
-            <h2>随记</h2>
-          </div>
-        </div>
-        <NoteEditorPanel
-          v-if="projectId"
-          ref="noteEditorRef"
-          :project-id="projectId"
-          :project-version-id="activeVersionId"
-          compact
-          fill-height
-        />
-        <p v-else class="character-empty">请先选择一个项目以记录随记。</p>
-      </aside>
     </div>
 
     <footer class="capture-footer">
@@ -2711,7 +2705,24 @@ onBeforeUnmount(() => {
 .capture-card-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .capture-workspace.ultra-wide {
-  grid-template-columns: minmax(600px, 1fr) 316px 324px;
+  grid-template-columns: minmax(600px, 1fr) 640px;
+}
+
+.ultra-wide :deep(.label-panel.is-static) {
+  display: grid;
+  grid-template-columns: 316px 324px;
+  grid-template-rows: minmax(0, 1fr);
+  padding: 0;
+  gap: 0;
+}
+
+.ultra-wide .capture-label-pane {
+  grid-area: 1 / 1;
+  padding: 20px;
+}
+
+.ultra-wide .capture-note-pane {
+  grid-area: 1 / 2;
 }
 
 .capture-side-note-rail {
@@ -2722,8 +2733,6 @@ onBeforeUnmount(() => {
   min-height: 0;
   padding: 20px;
   border-left: 1px solid color-mix(in srgb, var(--capture-border) 75%, transparent);
-  background: color-mix(in srgb, var(--card) 58%, transparent);
-  backdrop-filter: var(--panel-blur);
 }
 
 .capture-side-note-rail h2 {
