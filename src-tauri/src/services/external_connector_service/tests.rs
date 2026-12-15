@@ -600,3 +600,29 @@ async fn exception_work_slug_rename_preserves_project_default_slug() {
     assert_eq!(exception_next.payload["workId"], "WORK-B");
     assert_eq!(exception_next.payload["workSlug"], "work-b-new");
 }
+
+#[tokio::test]
+async fn forward_unc_is_redacted_and_blocked_in_frozen_notes() {
+    let pool = crate::db::test_pool().await;
+    let versions = seed(&pool).await;
+    set_default(&pool, "test", "WORK-A").await;
+    let preview = preview_external_version_push(&pool, None, push(&versions[2], "test"))
+        .await
+        .unwrap();
+    let mut payload: ExternalVersionPayload = serde_json::from_value(preview.payload).unwrap();
+    for path in [
+        "//host/share/dir/file.png",
+        "//server/docs/note.md",
+        "//host/share",
+    ] {
+        payload.notes = Some(path.into());
+        assert!(validate_frozen_privacy(&payload).is_err());
+        payload.notes = sanitize_outbound_notes(path, &mut Vec::new());
+        assert_eq!(payload.notes.as_deref(), Some("[本地路径已脱敏]"));
+        validate_frozen_privacy(&payload).unwrap();
+    }
+    let url = "https://example.com/foo/bar";
+    payload.notes = sanitize_outbound_notes(url, &mut Vec::new());
+    assert_eq!(payload.notes.as_deref(), Some(url));
+    validate_frozen_privacy(&payload).unwrap();
+}
