@@ -155,7 +155,7 @@ async fn ensure_note(
             };
             changed = true;
             note = sqlx::query_as(
-                "UPDATE project_notes SET destination_directory = ?, remote_path = ?, status = 'pending', next_retry_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND remote_path IS NULL RETURNING *",
+                "UPDATE project_notes SET destination_directory = ?, remote_path = ?, status = 'pending', attempt_count = 0, next_retry_at = NULL, error_message = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND remote_path IS NULL RETURNING *",
             ).bind(destination).bind(path_to_string(&path)).bind(&note.id).fetch_one(&mut *tx).await?;
         }
     }
@@ -595,7 +595,7 @@ pub(crate) async fn refresh_for_external_push(
 
 pub async fn sync_once(pool: &SqlitePool, app: Option<&AppHandle>) -> Result<bool, AppError> {
     let candidate: Option<ProjectNote> = sqlx::query_as(
-        "SELECT n.* FROM project_notes n JOIN projects p ON p.id = n.project_id WHERE ((n.status IN ('pending', 'failed') AND (n.next_retry_at IS NULL OR n.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) OR (n.project_version_id IS NULL AND n.remote_path IS NOT NULL AND n.status = 'synced' AND p.destination_directory IS NOT NULL AND trim(p.destination_directory) != '' AND (n.next_retry_at IS NULL OR n.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AND lower(replace(n.remote_path, '\\', '/')) = lower(replace(rtrim(p.destination_directory, '/\\') || '/笔记.md', '\\', '/'))) OR (n.status = 'local_only' AND p.destination_directory IS NOT NULL AND trim(p.destination_directory) != '')) ORDER BY n.updated_at, n.id LIMIT 1",
+        "SELECT n.* FROM project_notes n JOIN projects p ON p.id = n.project_id WHERE ((n.status IN ('pending', 'failed') AND (n.next_retry_at IS NULL OR n.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))) OR (n.project_version_id IS NULL AND n.remote_path IS NOT NULL AND n.status = 'synced' AND p.destination_directory IS NOT NULL AND trim(p.destination_directory) != '' AND (n.next_retry_at IS NULL OR n.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) AND lower(replace(n.remote_path, '\\', '/')) = lower(replace(rtrim(p.destination_directory, '/\\') || '/笔记.md', '\\', '/'))) OR (n.status = 'local_only' AND p.destination_directory IS NOT NULL AND trim(p.destination_directory) != '' AND (n.next_retry_at IS NULL OR n.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') OR n.destination_directory IS NOT p.destination_directory))) ORDER BY n.updated_at, n.id LIMIT 1",
     ).fetch_optional(pool).await?;
     let Some(candidate) = candidate else {
         return Ok(false);
@@ -606,13 +606,46 @@ pub async fn sync_once(pool: &SqlitePool, app: Option<&AppHandle>) -> Result<boo
     )
     .await;
     // Never use the pre-lock snapshot for disk I/O or CAS writes.
-    let note = ensure_note(
+    let note = match ensure_note(
         pool,
         app,
         &candidate.project_id,
         candidate.project_version_id.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok(note) => note,
+        Err(AppError::Validation(message)) => {
+            let attempt = candidate.attempt_count.saturating_add(1);
+            let retry = match attempt {
+                1 => "+2 seconds",
+                2 => "+10 seconds",
+                3 => "+30 seconds",
+                _ => "+60 seconds",
+            };
+            let project_dest: Option<String> =
+                sqlx::query_scalar("SELECT destination_directory FROM projects WHERE id = ?")
+                    .bind(&candidate.project_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .flatten();
+            if let Some(deferred) = sqlx::query_as::<_, ProjectNote>(
+                "UPDATE project_notes SET destination_directory = CASE WHEN remote_path IS NULL THEN ? ELSE destination_directory END, attempt_count = ?, next_retry_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?), error_message = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *",
+            )
+            .bind(project_dest)
+            .bind(attempt)
+            .bind(retry)
+            .bind(&message)
+            .bind(&candidate.id)
+            .fetch_optional(pool)
+            .await?
+            {
+                emit_updated(app, &deferred);
+            }
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
     let due: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM project_notes WHERE id = ? AND status IN ('pending', 'failed') AND (next_retry_at IS NULL OR next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
     ).bind(&note.id).fetch_one(pool).await?;
@@ -1439,5 +1472,108 @@ mod tests {
                 .await
                 .expect("read remote");
         assert_eq!(written, "queued content");
+    }
+
+    #[tokio::test]
+    async fn background_sync_once_defers_path_collision_without_blocking_other_projects() {
+        let pool = db::test_pool().await;
+        let (workspace, project_a, _source_a, shared_dest) = project_with_session(&pool).await;
+        get_or_create(&pool, &project_a, None).await.unwrap();
+        assert!(sync_once(&pool, None).await.unwrap());
+
+        // Project B creates a local_only overview first, then points to A's archive directory.
+        let project_b = project_service::create(
+            &pool,
+            CreateProjectInput {
+                name: "Project B".into(),
+                description: None,
+                cover_asset_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        let note_b = update_content(
+            &pool,
+            None,
+            UpdateProjectNoteInput {
+                project_id: project_b.clone(),
+                content: "B local".into(),
+                project_version_id: None,
+                expected_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(note_b.status, "local_only");
+        sqlx::query("UPDATE projects SET destination_directory = ? WHERE id = ?")
+            .bind(path_to_string(&shared_dest))
+            .bind(&project_b)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE project_notes SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+        )
+        .bind(&note_b.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Project C has a valid separate directory and a queued note newer than B.
+        let dest_c = workspace.path().join("archive_c");
+        tokio::fs::create_dir_all(&dest_c).await.unwrap();
+        let project_c = project_service::create(
+            &pool,
+            CreateProjectInput {
+                name: "Project C".into(),
+                description: None,
+                cover_asset_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+        sqlx::query("UPDATE projects SET destination_directory = ? WHERE id = ?")
+            .bind(path_to_string(&dest_c))
+            .bind(&project_c)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let note_c = get_or_create(&pool, &project_c, None).await.unwrap();
+        sqlx::query(
+            "UPDATE project_notes SET content = 'C queued', status = 'pending' WHERE id = ?",
+        )
+        .bind(&note_c.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // First cycle backs off colliding B; second cycle immediately syncs C.
+        assert!(sync_once(&pool, None).await.unwrap());
+        assert!(sync_once(&pool, None).await.unwrap());
+        assert_eq!(
+            tokio::fs::read_to_string(dest_c.join(NOTES_SUBDIR).join(OVERVIEW_NOTE_FILE_NAME))
+                .await
+                .unwrap(),
+            "C queued"
+        );
+
+        // Once B is given its own directory, background sync recovers immediately.
+        let dest_b = workspace.path().join("archive_b");
+        tokio::fs::create_dir_all(&dest_b).await.unwrap();
+        sqlx::query("UPDATE projects SET destination_directory = ? WHERE id = ?")
+            .bind(path_to_string(&dest_b))
+            .bind(&project_b)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(sync_once(&pool, None).await.unwrap());
+        assert_eq!(
+            tokio::fs::read_to_string(dest_b.join(NOTES_SUBDIR).join(OVERVIEW_NOTE_FILE_NAME))
+                .await
+                .unwrap(),
+            "B local"
+        );
     }
 }
