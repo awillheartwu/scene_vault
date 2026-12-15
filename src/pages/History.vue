@@ -160,39 +160,57 @@ async function initialize() {
       ? savedProjectId!
       : projects.value[0]?.id ?? "";
   }
-  await loadProjectFilters();
+  if (!projectId.value) pendingRouteVersion = null;
 }
 
-async function loadProjectFilters() {
+let filterLoadSeq = 0;
+let loadingFilters = false;
+
+async function loadProjectFilters(id: string) {
+  const seq = ++filterLoadSeq;
+  ++loadRequest;
+  loadingFilters = true;
+  loading.value = Boolean(id);
+  errorMessage.value = "";
+  sessions.value = [];
+  characters.value = [];
+  versions.value = [];
+  entries.value = [];
+  selectedId.value = null;
+  total.value = 0;
+  cancelVersionSelection();
   sessionId.value = "";
   characterId.value = "";
   versionFilter.value = pendingRouteVersion ?? "";
   pendingRouteVersion = null;
   batchAssignTargetVersion.value = "";
-  if (!projectId.value) {
-    sessions.value = [];
-    characters.value = [];
-    versions.value = [];
-    entries.value = [];
-    total.value = 0;
-    return;
-  }
-  const [nextSessions, nextCharacters, versionOverview] = await Promise.all([
-    captureApi.listSessions(projectId.value),
-    captureApi.listCharacters(projectId.value),
-    versionApi.getOverview(projectId.value).catch(() => null),
-  ]);
-  sessions.value = nextSessions;
-  characters.value = nextCharacters;
-  versions.value = versionOverview?.versions.map((item) => item.version) ?? [];
-  if (
-    versionFilter.value &&
-    versionFilter.value !== "unassigned" &&
-    !versions.value.some((version) => version.id === versionFilter.value)
-  ) {
-    versionFilter.value = "";
-  }
   page.value = 1;
+  try {
+    if (!id) return;
+    const [nextSessions, nextCharacters, versionOverview] = await Promise.all([
+      captureApi.listSessions(id),
+      captureApi.listCharacters(id),
+      versionApi.getOverview(id).catch(() => null),
+    ]);
+    if (seq !== filterLoadSeq || id !== projectId.value) return;
+    sessions.value = nextSessions;
+    characters.value = nextCharacters;
+    versions.value = versionOverview?.versions.map((item) => item.version) ?? [];
+    if (
+      versionFilter.value !== "unassigned" &&
+      !versions.value.some((version) => version.id === versionFilter.value)
+    ) {
+      versionFilter.value = "";
+    }
+  } catch (error) {
+    if (seq === filterLoadSeq && id === projectId.value) errorMessage.value = describeError(error);
+    return;
+  } finally {
+    if (seq === filterLoadSeq) {
+      loadingFilters = false;
+      loading.value = false;
+    }
+  }
   await load();
 }
 
@@ -222,6 +240,7 @@ async function assignVersionToItems(captureItemIds: string[], targetVersionId: s
 
 let loadRequest = 0;
 async function load() {
+  if (loadingFilters) return;
   const request = ++loadRequest;
   if (!projectId.value) return;
   loading.value = true;
@@ -406,11 +425,11 @@ async function reveal(path: string | null) {
   }
 }
 
-watch(projectId, loadProjectFilters);
+watch(projectId, loadProjectFilters, { flush: "sync" });
 watch([sessionId, versionFilter, characterId, status], () => {
   page.value = 1;
   void load();
-});
+}, { flush: "sync" });
 
 function onEntryDeleted() {
   deleteTarget.value = null;
@@ -445,6 +464,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   componentActive = false;
+  filterLoadSeq++;
   loadRequest++;
   unlisteners.forEach((unlisten) => unlisten());
 });

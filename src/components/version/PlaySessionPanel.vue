@@ -49,6 +49,8 @@ const emit = defineEmits<{
 
 const { listen, isActive } = useTauriEventListeners();
 
+const scopeKey = computed(() => JSON.stringify([props.projectId, props.projectVersionId, props.unassignedOnly]));
+const loadedScope = ref<string | null>(null);
 const sessions = ref<PlaySession[]>([]);
 const loading = ref(false);
 const busy = ref(false);
@@ -102,7 +104,9 @@ const runningSessions = computed(() =>
 
 async function loadSessions(silent = false) {
   const seq = ++loadSeq;
+  const scope = scopeKey.value;
   if (!props.projectId) {
+    loading.value = false;
     sessions.value = [];
     return;
   }
@@ -115,7 +119,8 @@ async function loadSessions(silent = false) {
       unassignedOnly: props.unassignedOnly,
       limit: 200,
     });
-    if (seq !== loadSeq || !isActive()) return;
+    if (seq !== loadSeq || scope !== scopeKey.value || !isActive()) return;
+    loadedScope.value = scope;
     sessions.value = rows;
     if (page.value > Math.max(1, Math.ceil(rows.length / PAGE_SIZE))) {
       page.value = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
@@ -194,7 +199,12 @@ async function submitManual() {
   }
 }
 
+function canEditSession(session: PlaySession) {
+  return loadedScope.value === scopeKey.value && sessions.value.includes(session);
+}
+
 function startEditIdle(session: PlaySession) {
+  if (!canEditSession(session)) return;
   editingSessionId.value = session.id;
   editIdleMinutes.value = String(Math.round(session.idleDeductionSeconds / 60));
   editNote.value = session.note ?? "";
@@ -205,6 +215,7 @@ function cancelEditIdle() {
 }
 
 async function saveEditIdle(session: PlaySession) {
+  if (!canEditSession(session)) return;
   if (!props.projectId || busy.value) return;
   const minutes = parseNonNegativeInt(editIdleMinutes.value);
   if (minutes === null) {
@@ -244,6 +255,7 @@ async function saveEditIdle(session: PlaySession) {
 }
 
 async function deductFullAsIdle(session: PlaySession) {
+  if (!canEditSession(session)) return;
   if (!props.projectId || busy.value) return;
   busy.value = true;
   try {
@@ -265,6 +277,7 @@ async function deductFullAsIdle(session: PlaySession) {
 }
 
 async function stopTracking(session: PlaySession) {
+  if (!canEditSession(session)) return;
   if (!props.projectId || busy.value) return;
   busy.value = true;
   try {
@@ -280,6 +293,7 @@ async function stopTracking(session: PlaySession) {
 }
 
 async function reassignVersion(session: PlaySession, nextVersionId: string | null) {
+  if (!canEditSession(session)) return;
   if (!props.projectId || busy.value) return;
   busy.value = true;
   try {
@@ -295,6 +309,7 @@ async function reassignVersion(session: PlaySession, nextVersionId: string | nul
 }
 
 async function removeSession(session: PlaySession) {
+  if (!canEditSession(session)) return;
   if (!props.projectId || busy.value) return;
   const confirmed = window.confirm(
     `确定删除这条 ${formatPlayDuration(session.effectiveDurationSeconds)} 的游玩记录吗？此操作无法撤销。`,
@@ -326,8 +341,10 @@ function formatStartedAt(iso: string): string {
 }
 
 watch(
-  () => [props.projectId, props.projectVersionId, props.unassignedOnly] as const,
+  scopeKey,
   () => {
+    loadedScope.value = null;
+    sessions.value = [];
     editingSessionId.value = null;
     manualOpen.value = false;
     page.value = 1;
@@ -433,7 +450,7 @@ onMounted(async () => {
       <LoaderCircle :size="16" class="animate-spin" />正在加载游玩记录…
     </div>
 
-    <div v-else-if="sessions.length" class="session-list">
+    <div v-else-if="loadedScope === scopeKey && sessions.length" class="session-list">
       <div
         v-for="session in pagedSessions"
         :key="session.id"

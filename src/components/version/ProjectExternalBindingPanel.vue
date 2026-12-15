@@ -257,12 +257,19 @@ watch(selectedProfileId, (nextId, prevId) => {
 
 <template>
   <div class="project-binding-panel">
-    <div v-if="loading && !profiles.length" class="panel-state">
+    <div v-if="loading && !enabledProfiles.length" class="panel-state">
       <LoaderCircle :size="15" class="animate-spin" />
       <span>正在读取外部连接器…</span>
     </div>
 
-    <div v-else-if="!enabledProfiles.length" class="offline-strip">
+    <div v-else-if="errorMessage && !enabledProfiles.length" class="binding-error" role="alert">
+      <span>{{ errorMessage }}</span>
+      <button type="button" class="secondary-action compact-action" @click="loadProfilesAndOverview">
+        重新读取
+      </button>
+    </div>
+
+    <div v-else-if="projectId && !enabledProfiles.length" class="offline-strip">
       <div class="offline-copy">
         <Plug :size="16" aria-hidden="true" />
         <span>当前处于纯本地离线模式；如需同步游玩记录与随记，可在设置页启用外部连接器。</span>

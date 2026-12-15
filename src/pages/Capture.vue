@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onBeforeRouteLeave } from "vue-router";
 import { isOlderCapture } from "@/lib/capture-api";
 import FaceRoiSelector from '@/components/capture/FaceRoiSelector.vue';
 import CharacterAvatar from '@/components/character/CharacterAvatar.vue';
@@ -131,6 +132,17 @@ const activeVersionId = ref<string | null>(null);
 const activeVersionLabel = ref<string | null>(null);
 const versionLabelsById = ref<Record<string, string>>({});
 const noteEditorRef = ref<InstanceType<typeof NoteEditorPanel> | null>(null);
+
+// Keep the editor mounted even while the drawer has no slot in the DOM.
+const notePane = ref<HTMLElement | null>(null);
+const detachedNotePane = document.createElement("div");
+
+function confirmLeaveNote() {
+  return noteEditorRef.value?.confirmLeaveScope() ?? true;
+}
+
+onBeforeRouteLeave(confirmLeaveNote);
+
 const versionBarRefreshKey = ref(0);
 
 async function onSelectProject(nextProjectId: string) {
@@ -1621,6 +1633,10 @@ function normalizeError(error: unknown): string {
   return describeError(error);
 }
 
+watch(isWideLayout, (wide) => {
+  if (!wide && rightPanelTab.value === "note") labelPanelOpen.value = true;
+});
+
 watch(projectId, () => void loadProject());
 watch(
   projectId,
@@ -2108,6 +2124,7 @@ onBeforeUnmount(() => {
 
       <ResponsiveDetailPanel
         v-model:open="labelPanelOpen"
+        :before-close="confirmLeaveNote"
         :title="!isUltraWideLayout && rightPanelTab === 'note' ? '快捷随记' : '角色与分类'"
         :description="!isUltraWideLayout && rightPanelTab === 'note' ? '记录当前版本或项目总览随记，支持与外部编辑器同步。' : '选择分类，并在人物截图中指定主角色。'"
         panel-class="label-panel"
@@ -2140,16 +2157,20 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="!isUltraWideLayout" v-show="rightPanelTab === 'note'" class="capture-note-pane">
-          <NoteEditorPanel
-            v-if="projectId"
-            ref="noteEditorRef"
-            :project-id="projectId"
-            :project-version-id="activeVersionId"
-            compact
-            fill-height
-          />
-          <p v-else class="character-empty">请先选择一个项目以记录随记。</p>
+        <div
+          v-show="isUltraWideLayout || rightPanelTab === 'note'"
+          ref="notePane"
+          class="capture-note-pane"
+          :class="{ 'capture-side-note-rail': isUltraWideLayout }"
+          aria-label="快捷随记"
+          @focusin="rightPanelTab = 'note'"
+        >
+          <div v-if="isUltraWideLayout" class="label-panel-heading">
+            <div>
+              <span class="eyebrow">双层随记</span>
+              <h2>随记</h2>
+            </div>
+          </div>
         </div>
 
         <div v-show="isUltraWideLayout || rightPanelTab === 'label'" class="capture-label-pane">
@@ -2298,17 +2319,7 @@ onBeforeUnmount(() => {
         </div>
       </ResponsiveDetailPanel>
 
-      <aside
-        v-if="isUltraWideLayout"
-        class="capture-side-note-rail"
-        aria-label="快捷随记"
-      >
-        <div class="label-panel-heading">
-          <div>
-            <span class="eyebrow">双层随记</span>
-            <h2>随记</h2>
-          </div>
-        </div>
+      <Teleport :to="notePane ?? detachedNotePane">
         <NoteEditorPanel
           v-if="projectId"
           ref="noteEditorRef"
@@ -2318,7 +2329,7 @@ onBeforeUnmount(() => {
           fill-height
         />
         <p v-else class="character-empty">请先选择一个项目以记录随记。</p>
-      </aside>
+      </Teleport>
     </div>
 
     <footer class="capture-footer">
@@ -2711,7 +2722,24 @@ onBeforeUnmount(() => {
 .capture-card-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .capture-workspace.ultra-wide {
-  grid-template-columns: minmax(600px, 1fr) 316px 324px;
+  grid-template-columns: minmax(600px, 1fr) 640px;
+}
+
+.ultra-wide :deep(.label-panel.is-static) {
+  display: grid;
+  grid-template-columns: 316px 324px;
+  grid-template-rows: minmax(0, 1fr);
+  padding: 0;
+  gap: 0;
+}
+
+.ultra-wide .capture-label-pane {
+  grid-area: 1 / 1;
+  padding: 20px;
+}
+
+.ultra-wide .capture-note-pane {
+  grid-area: 1 / 2;
 }
 
 .capture-side-note-rail {
@@ -2722,8 +2750,6 @@ onBeforeUnmount(() => {
   min-height: 0;
   padding: 20px;
   border-left: 1px solid color-mix(in srgb, var(--capture-border) 75%, transparent);
-  background: color-mix(in srgb, var(--card) 58%, transparent);
-  backdrop-filter: var(--panel-blur);
 }
 
 .capture-side-note-rail h2 {
