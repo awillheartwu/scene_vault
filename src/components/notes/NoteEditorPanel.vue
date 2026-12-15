@@ -71,6 +71,9 @@ const resolving = ref(false);
 const errorMessage = ref("");
 const incomingNote = ref<ProjectNote | null>(null);
 const editable = computed(() => !loading.value && !resolving.value && note.value && noteMatchesScope(note.value));
+let editSeq = 0;
+let submittedEditSeq = 0;
+let submittedContent = "";
 let pendingSave: Promise<boolean> | null = null;
 
 let loadSeq = 0;
@@ -175,15 +178,22 @@ function receiveUpdate(next: ProjectNote) {
   if (!noteMatchesScope(next)) return;
   const latest = incomingNote.value ?? note.value;
   if (latest && next.contentRevision < latest.contentRevision) return;
+  // An undo can match the old baseline while the submitted text is still in flight.
+  const editedDuringSave = saving.value && editSeq !== submittedEditSeq;
+  if (editedDuringSave && next.content === submittedContent) {
+    incomingNote.value = null;
+    setNote(next, false);
+    return;
+  }
   // Keep the draft's original revision until the user explicitly accepts the update.
-  if (dirty.value && next.content !== draft.value && (
+  if ((dirty.value || editedDuringSave) && next.content !== draft.value && (
     next.contentRevision !== note.value?.contentRevision || next.content !== note.value?.content
   )) {
     incomingNote.value = next;
     return;
   }
   incomingNote.value = null;
-  setNote(next, !dirty.value || next.content === draft.value);
+  setNote(next, !editedDuringSave && (!dirty.value || next.content === draft.value));
 }
 
 async function loadVersionsIfNeeded() {
@@ -240,6 +250,7 @@ function save(overwriteRevision?: number): Promise<boolean> {
   if (!dirty.value && overwriteRevision === undefined) return Promise.resolve(true);
   pendingSave = persist(note.value, overwriteRevision ?? note.value.contentRevision).finally(() => {
     pendingSave = null;
+    submittedContent = "";
     saving.value = false;
   });
   return pendingSave;
@@ -250,15 +261,16 @@ async function persist(base: ProjectNote, expectedRevision: number): Promise<boo
   errorMessage.value = "";
   const targetProjectId = base.projectId;
   const targetVersionId = base.projectVersionId;
-  const pendingDraft = draft.value;
+  submittedContent = draft.value;
+  submittedEditSeq = editSeq;
 
   try {
-    const updated = await captureApi.updateProjectNote(targetProjectId, pendingDraft, {
+    const updated = await captureApi.updateProjectNote(targetProjectId, submittedContent, {
       projectVersionId: targetVersionId,
       expectedRevision,
     });
     if (!isActive()) return true;
-    const stillMatches = draft.value === pendingDraft;
+    const stillMatches = editSeq === submittedEditSeq && draft.value === submittedContent;
     if (note.value?.projectId === updated.projectId && note.value?.projectVersionId === updated.projectVersionId) {
       const newer = incomingNote.value ?? note.value;
       if (newer.contentRevision <= updated.contentRevision) {
@@ -346,8 +358,10 @@ function overwriteWithDraft() {
   }
 }
 
+let resolutionUpdate: ProjectNote | null = null;
+
 async function resolveConflict(strategy: NoteConflictStrategy) {
-  if (!props.projectId || !note.value || resolving.value) return;
+  if (!props.projectId || !note.value || resolving.value || saving.value) return;
   if (strategy === "use_external" && dirty.value) {
     const confirmed = window.confirm(
       "当前编辑区还有未保存改动，采用外部内容将替换为磁盘上的外部版本。是否继续？",
@@ -366,9 +380,8 @@ async function resolveConflict(strategy: NoteConflictStrategy) {
         projectVersionId: targetVersionId,
         expectedRevision: note.value.contentRevision,
       });
-      if (isActive() && noteMatchesScope(saved)) {
-        setNote(saved, true);
-      }
+      if (!isActive() || !noteMatchesScope(saved)) return;
+      setNote(saved);
     }
     const resolved = await captureApi.resolveProjectNoteConflict(
       targetProjectId,
@@ -390,6 +403,10 @@ async function resolveConflict(strategy: NoteConflictStrategy) {
     errorMessage.value = describeError(error);
   } finally {
     resolving.value = false;
+    if (resolutionUpdate && resolutionUpdate.contentRevision > (note.value?.contentRevision ?? -1)) {
+      receiveUpdate(resolutionUpdate);
+    }
+    resolutionUpdate = null;
   }
 }
 
@@ -468,6 +485,10 @@ async function revealConflictBackup() {
   } catch (error) {
     toast.error(describeError(error));
   }
+}
+
+function onEditorInput() {
+  editSeq++;
 }
 
 function onEditorBlur() {
@@ -564,7 +585,15 @@ onMounted(async () => {
   try {
     await listen<ProjectNote>("notes:updated", (event) => {
       const incoming = event.payload;
-      if (incoming) receiveUpdate(incoming);
+      if (!incoming) return;
+      // Conflict resolution returns both intermediate and final documents itself.
+      if (resolving.value && noteMatchesScope(incoming)) {
+        if (!resolutionUpdate || incoming.contentRevision >= resolutionUpdate.contentRevision) {
+          resolutionUpdate = incoming;
+        }
+        return;
+      }
+      receiveUpdate(incoming);
     });
   } catch {
     // Browser preview without Tauri event bridge.
@@ -577,6 +606,7 @@ onBeforeUnmount(() => {
 
 defineExpose({
   confirmLeaveScope,
+  getActiveScopeVersionId: () => activeVersionId.value,
   saveIfDirty: async () => {
     if (dirty.value && note.value) {
       await save();
@@ -690,6 +720,7 @@ defineExpose({
           type="button"
           class="sv-note-conflict-btn primary"
           :disabled="resolving || saving"
+          @mousedown.prevent
           @click="resolveConflict('keep_local')"
         >
           <LoaderCircle v-if="resolving" :size="14" class="animate-spin" />
@@ -741,6 +772,7 @@ defineExpose({
       <textarea
         v-if="!previewMode"
         v-model="draft"
+        @input="onEditorInput"
         class="sv-note-editor"
         :style="fillHeight ? undefined : { minHeight: `${minHeight}px` }"
         :disabled="!editable"

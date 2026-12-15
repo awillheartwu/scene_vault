@@ -14,7 +14,7 @@ const { api, listen } = vi.hoisted(() => ({
   listen: vi.fn(async (_name: string, _callback: (event: { payload: unknown }) => void) => vi.fn()),
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
-vi.mock("@/lib/capture-api", () => ({ captureApi: api }));
+vi.mock("@/lib/capture-api", () => ({ captureApi: api, pathFileName: (path: string) => path }));
 vi.mock("@/lib/toast", () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }));
 
 const base = { projectId: "game", projectVersionId: null, content: "原文", contentRevision: 1 };
@@ -126,5 +126,76 @@ it("新作用域加载期间不保留可编辑的旧正文", async () => {
   finish({ ...base, projectVersionId: "release", content: "版本正文" });
   await flushPromises();
   expect(wrapper.get("textarea").element.value).toBe("版本正文");
+  wrapper.unmount();
+});
+
+it.each([true, false])("保存期间撤销回原文不会被覆盖（先收到事件 %s）", async (eventFirst) => {
+  let finish!: (value: unknown) => void;
+  api.updateProjectNote.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const wrapper = await openEditor();
+  const editor = wrapper.get("textarea");
+  await editor.setValue(latest.content);
+  await wrapper.get(".sv-note-save").trigger("click");
+  await editor.setValue(base.content);
+  if (eventFirst) {
+    listen.mock.calls[0][1]({ payload: latest });
+    await flushPromises();
+    expect(editor.element.value).toBe(base.content);
+    expect(wrapper.find(".sv-note-notice").exists()).toBe(false);
+  }
+  finish(latest);
+  await flushPromises();
+  expect(editor.element.value).toBe(base.content);
+  expect(wrapper.vm.dirty).toBe(true);
+  api.updateProjectNote.mockResolvedValueOnce({ ...base, contentRevision: 3 });
+  await wrapper.get(".sv-note-save").trigger("click");
+  await flushPromises();
+  expect(api.updateProjectNote).toHaveBeenLastCalledWith("game", base.content, {
+    projectVersionId: null, expectedRevision: 2,
+  });
+  wrapper.unmount();
+});
+
+it("保留本地先持久化冲突草稿，再解决冲突，同步期间不误报外部更新", async () => {
+  const conflict = { ...base, status: "conflict", conflictBackupPath: "backup.md" };
+  const saved = { ...conflict, content: "修改稿", contentRevision: 2 };
+  api.getProjectNote.mockResolvedValueOnce(conflict);
+  let save!: (value: unknown) => void;
+  let resolve!: (value: unknown) => void;
+  api.updateProjectNote.mockImplementationOnce(() => new Promise(done => { save = done; }));
+  api.resolveProjectNoteConflict.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  const wrapper = await openEditor();
+  await wrapper.get("textarea").setValue(saved.content);
+  await wrapper.get(".sv-note-conflict-btn.primary").trigger("click");
+  expect(api.updateProjectNote).toHaveBeenCalledWith("game", saved.content, {
+    projectVersionId: null, expectedRevision: 1,
+  });
+  expect(api.resolveProjectNoteConflict).not.toHaveBeenCalled();
+  listen.mock.calls[0][1]({ payload: saved });
+  save(saved);
+  await flushPromises();
+  expect(wrapper.vm.note).toMatchObject(saved);
+  expect(api.resolveProjectNoteConflict).toHaveBeenCalledWith("game", "keep_local", null);
+  expect(wrapper.find(".sv-note-notice").exists()).toBe(false);
+  expect(toast.success).not.toHaveBeenCalled();
+  resolve({ ...saved, status: "synced", conflictBackupPath: null });
+  await flushPromises();
+  expect(wrapper.vm.note?.status).toBe("synced");
+  expect(wrapper.get("textarea").element.value).toBe(saved.content);
+  expect(toast.success).toHaveBeenCalledTimes(1);
+  wrapper.unmount();
+});
+
+it("冲突草稿更新失败时保留输入并中止写盘", async () => {
+  api.getProjectNote.mockResolvedValueOnce({ ...base, status: "conflict" });
+  api.updateProjectNote.mockRejectedValueOnce(new Error("修订号冲突"));
+  const wrapper = await openEditor();
+  await wrapper.get("textarea").setValue("修改稿");
+  await wrapper.get(".sv-note-conflict-btn.primary").trigger("click");
+  await flushPromises();
+  expect(wrapper.get(".sv-note-error").text()).toContain("修订号冲突");
+  expect(api.resolveProjectNoteConflict).not.toHaveBeenCalled();
+  expect(wrapper.get("textarea").element.value).toBe("修改稿");
+  expect(wrapper.vm.dirty).toBe(true);
   wrapper.unmount();
 });

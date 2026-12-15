@@ -2029,3 +2029,52 @@ it("跨过超宽断点保留同一输入框、草稿和光标，取消放弃时�
     window.matchMedia = media;
   }
 });
+
+it("跨过 1440px 后抽屉关闭可取消，返回宽屏仍保留同一份草稿", async () => {
+  const media = window.matchMedia;
+  const changes = new EventTarget();
+  window.matchMedia = (query) => {
+    const result = media(query);
+    if (query.includes("1440px")) {
+      Object.assign(result, {
+        addEventListener: changes.addEventListener.bind(changes),
+        removeEventListener: changes.removeEventListener.bind(changes),
+      });
+    }
+    return result;
+  };
+  function resize(width: number) {
+    window.innerWidth = width;
+    changes.dispatchEvent(Object.assign(new Event("change"), { matches: width >= 1440 }));
+    return flushPromises();
+  }
+
+  api.getProjectNote.mockResolvedValue({
+    projectId: project.id, projectVersionId: null, content: "旧正文", contentRevision: 7,
+  });
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  const wrapper = mount(Capture, { attachTo: document.body });
+  try {
+    await flushPromises();
+    await wrapper.findAll(".right-panel-tab")[1].trigger("click");
+    const editor = wrapper.get<HTMLTextAreaElement>(".sv-note-editor");
+    await editor.setValue("未保存草稿");
+    await resize(1439);
+    const drawer = document.body.querySelector(".responsive-detail-panel.is-drawer")!;
+    expect(drawer.querySelector(".sv-note-editor")).toBe(editor.element);
+    drawer.querySelector<HTMLButtonElement>('[aria-label="关闭详情"]')!.click();
+    await flushPromises();
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("未保存草稿"));
+    expect(drawer.isConnected).toBe(true);
+    expect(editor.element.value).toBe("未保存草稿");
+    await resize(1440);
+    expect(wrapper.get(".is-static .sv-note-editor").element).toBe(editor.element);
+    expect(editor.element.value).toBe("未保存草稿");
+    expect(api.getProjectNote).toHaveBeenCalledTimes(1);
+  } finally {
+    wrapper.unmount();
+    confirm.mockRestore();
+    window.innerWidth = 1440;
+    window.matchMedia = media;
+  }
+});

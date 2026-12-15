@@ -543,8 +543,9 @@ async function toggleArchiveStatus(version: ProjectVersion) {
 
 async function deleteVersion(summary: ProjectVersionSummary) {
   if (!projectId.value) return;
-  const editingThisVersion =
-    selectedVersionId.value === summary.version.id && Boolean(noteEditorRef.value?.dirty);
+  const editor = noteEditorRef.value;
+  const editingThisVersion = editor?.dirty && editor.getActiveScopeVersionId() === summary.version.id;
+  if (editor?.dirty && !editingThisVersion && !(await editor.confirmLeaveScope())) return;
   const noteLines: string[] = [];
   const affectsDialogueTotal = Boolean(dialogueTotalIds.value?.includes(summary.version.id));
   if (summary.hasUnsyncedNote || editingThisVersion) {

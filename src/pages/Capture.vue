@@ -133,7 +133,15 @@ const activeVersionLabel = ref<string | null>(null);
 const versionLabelsById = ref<Record<string, string>>({});
 const noteEditorRef = ref<InstanceType<typeof NoteEditorPanel> | null>(null);
 
-onBeforeRouteLeave(async () => (await noteEditorRef.value?.confirmLeaveScope()) !== false);
+// Keep the editor mounted even while the drawer has no slot in the DOM.
+const notePane = ref<HTMLElement | null>(null);
+const detachedNotePane = document.createElement("div");
+
+function confirmLeaveNote() {
+  return noteEditorRef.value?.confirmLeaveScope() ?? true;
+}
+
+onBeforeRouteLeave(confirmLeaveNote);
 
 const versionBarRefreshKey = ref(0);
 
@@ -1625,6 +1633,10 @@ function normalizeError(error: unknown): string {
   return describeError(error);
 }
 
+watch(isWideLayout, (wide) => {
+  if (!wide && rightPanelTab.value === "note") labelPanelOpen.value = true;
+});
+
 watch(projectId, () => void loadProject());
 watch(
   projectId,
@@ -2112,6 +2124,7 @@ onBeforeUnmount(() => {
 
       <ResponsiveDetailPanel
         v-model:open="labelPanelOpen"
+        :before-close="confirmLeaveNote"
         :title="!isUltraWideLayout && rightPanelTab === 'note' ? '快捷随记' : '角色与分类'"
         :description="!isUltraWideLayout && rightPanelTab === 'note' ? '记录当前版本或项目总览随记，支持与外部编辑器同步。' : '选择分类，并在人物截图中指定主角色。'"
         panel-class="label-panel"
@@ -2146,6 +2159,7 @@ onBeforeUnmount(() => {
 
         <div
           v-show="isUltraWideLayout || rightPanelTab === 'note'"
+          ref="notePane"
           class="capture-note-pane"
           :class="{ 'capture-side-note-rail': isUltraWideLayout }"
           aria-label="快捷随记"
@@ -2157,15 +2171,6 @@ onBeforeUnmount(() => {
               <h2>随记</h2>
             </div>
           </div>
-          <NoteEditorPanel
-            v-if="projectId"
-            ref="noteEditorRef"
-            :project-id="projectId"
-            :project-version-id="activeVersionId"
-            compact
-            fill-height
-          />
-          <p v-else class="character-empty">请先选择一个项目以记录随记。</p>
         </div>
 
         <div v-show="isUltraWideLayout || rightPanelTab === 'label'" class="capture-label-pane">
@@ -2313,6 +2318,18 @@ onBeforeUnmount(() => {
         </div>
         </div>
       </ResponsiveDetailPanel>
+
+      <Teleport :to="notePane ?? detachedNotePane">
+        <NoteEditorPanel
+          v-if="projectId"
+          ref="noteEditorRef"
+          :project-id="projectId"
+          :project-version-id="activeVersionId"
+          compact
+          fill-height
+        />
+        <p v-else class="character-empty">请先选择一个项目以记录随记。</p>
+      </Teleport>
     </div>
 
     <footer class="capture-footer">

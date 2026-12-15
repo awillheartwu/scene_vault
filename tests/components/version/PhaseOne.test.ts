@@ -11,7 +11,13 @@ vi.mock("@/lib/version-api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/capture-api", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/capture-api")>(),
-  captureApi: { listProjects: vi.fn(), listSourceDirectories: vi.fn() },
+  captureApi: {
+    listProjects: vi.fn(), listSourceDirectories: vi.fn(),
+    getAppSettings: async () => ({ autoSaveNotes: false }),
+    getProjectNote: async (projectId: string, projectVersionId: string | null) => ({
+      projectId, projectVersionId, content: "", contentRevision: 1,
+    }),
+  },
 }));
 vi.mock("@/lib/external-connector-api", async (importOriginal) => {
   const api = await importOriginal<typeof import("@/lib/external-connector-api")>();
@@ -68,7 +74,7 @@ function overview(defaultWork: string, versions: VersionExternalSync[]): Project
 }
 
 describe("手选对话数合计", () => {
-  it("版本页按需开启离线合计，删除代表包前说明合计影响", async () => {
+  function prepareVersion() {
     const release = version("s3", "S3", 100);
     let projectOverview: ProjectVersionOverview = {
       projectId: "project", activeVersionId: "s3", totalVersionCount: 1, totalArchivedCaptureCount: 0,
@@ -94,6 +100,33 @@ describe("手选对话数合计", () => {
     vi.mocked(versionApi.setDialogueTotal).mockImplementation(async (_, ids) => {
       projectOverview = { ...projectOverview, dialogueTotalVersionIds: ids };
     });
+  }
+
+  it("删除选中版本前单独确认总览草稿，取消后保留原稿", async () => {
+    prepareVersion();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const wrapper = shallowMount(Versions, { global: { stubs: { NoteEditorPanel: false } } });
+    try {
+      await flushPromises();
+      const scope = wrapper.get<HTMLSelectElement>(".sv-note-scope-select");
+      expect(scope.element.value).toBe("s3");
+      await scope.setValue("");
+      await flushPromises();
+      await wrapper.get(".sv-note-editor").setValue("总览草稿");
+      await wrapper.get(".version-detail-actions .danger").trigger("click");
+      await flushPromises();
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("切换后会丢失未保存草稿"));
+      expect(versionApi.deleteVersion).not.toHaveBeenCalled();
+      expect(wrapper.get<HTMLTextAreaElement>(".sv-note-editor").element.value).toBe("总览草稿");
+    } finally {
+      wrapper.unmount();
+      confirm.mockRestore();
+    }
+  });
+
+  it("版本页按需开启离线合计，删除代表包前说明合计影响", async () => {
+    prepareVersion();
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
     const wrapper = shallowMount(Versions, {
       global: { stubs: {

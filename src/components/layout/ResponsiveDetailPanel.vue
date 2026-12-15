@@ -18,6 +18,7 @@ const props = withDefaults(
     description?: string;
     closeLabel?: string;
     panelClass?: string;
+    beforeClose?: () => boolean | Promise<boolean>;
   }>(),
   {
     description: "",
@@ -32,6 +33,21 @@ const emit = defineEmits<{
 
 const { isWideLayout } = useAdaptiveLayout();
 let restoreTarget: HTMLElement | null = null;
+let checkingClose = false;
+
+async function requestOpen(open: boolean) {
+  if (open || !props.beforeClose) {
+    emit("update:open", open);
+    return;
+  }
+  if (checkingClose) return;
+  checkingClose = true;
+  try {
+    if (await props.beforeClose()) emit("update:open", false);
+  } finally {
+    checkingClose = false;
+  }
+}
 
 watch(
   () => props.open,
@@ -55,7 +71,7 @@ watch(
   <DialogRoot
     v-else
     :open="props.open"
-    @update:open="emit('update:open', $event)"
+    @update:open="requestOpen"
   >
     <DialogPortal>
       <DialogOverlay class="responsive-detail-scrim" />
@@ -72,7 +88,7 @@ watch(
             class="icon-action"
             :aria-label="closeLabel"
             :title="closeLabel"
-            @click="emit('update:open', false)"
+            @click="requestOpen(false)"
           >
             <X :size="18" aria-hidden="true" />
           </button>
