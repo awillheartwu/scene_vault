@@ -53,3 +53,14 @@ test('rejects query and fragment delimiters in explicit and configured public li
     }
   }
 });
+
+test('rejects GitHub publish endpoints with a trailing DNS root dot', () => {
+  for (const base of ['https://github.com.', 'https://api.github.com.']) {
+    for (const args of [[], ['--dry-run']]) {
+      const result = announce(base, args);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /must not point to GitHub/);
+      assert.doesNotMatch(result.stdout + result.stderr, /mock-token/);
+    }
+  }
+});

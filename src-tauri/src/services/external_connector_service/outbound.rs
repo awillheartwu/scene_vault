@@ -92,7 +92,7 @@ fn looks_like_posix_abs_path(rest: &str) -> bool {
         .is_some_and(|c| !c.is_whitespace() && !hard_delimiter(c) && c != '/')
 }
 
-fn ends_with_scheme(prefix: &str) -> bool {
+fn ends_with_public_scheme(prefix: &str) -> bool {
     let Some(before_colon) = prefix.strip_suffix(':') else {
         return false;
     };
@@ -100,10 +100,7 @@ fn ends_with_scheme(prefix: &str) -> bool {
         .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
         .next()
         .unwrap_or_default();
-    scheme
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphabetic)
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
 }
 
 fn starts_new_path_or_uri(text: &str) -> bool {
@@ -207,7 +204,7 @@ pub fn sanitize_outbound_notes(text: &str, warnings: &mut Vec<String>) -> Option
         let boundary = previous.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
         let unix_boundary = boundary
             && !matches!(previous, Some('/' | '.' | '-' | '~'))
-            && !(rest.starts_with("//") && ends_with_scheme(&filtered[..cursor]));
+            && !(rest.starts_with("//") && ends_with_public_scheme(&filtered[..cursor]));
         let bytes = rest.as_bytes();
         let drive = boundary
             && bytes.len() >= 3

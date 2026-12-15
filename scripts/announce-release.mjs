@@ -144,7 +144,8 @@ function validatePublishUrl(value) {
   if (parsed.protocol !== 'https:' && !loopback) {
     throw new Error('Publish API URL requires HTTPS except for HTTP on localhost, 127.0.0.1 or [::1].');
   }
-  if (parsed.hostname === 'github.com' || parsed.hostname.endsWith('.github.com')) {
+  const hostname = parsed.hostname.replace(/\.+$/, '');
+  if (hostname === 'github.com' || hostname.endsWith('.github.com')) {
     throw new Error('Publish API URL must not point to GitHub; use PUBLIC_WEB_URL or --release-url for the public release link.');
   }
 }

@@ -1,11 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
-use sqlx::{SqliteConnection, SqlitePool};
+use super::project_version_service::normalized_path;
+use sqlx::SqlitePool;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -114,20 +115,40 @@ async fn ensure_note(
     .bind(project_version_id)
     .fetch_one(&mut *tx)
     .await?;
-    if note.remote_path.is_none() {
-        if let Some(destination) = destination
+    // Reserve both overview names across the migration's transaction boundary.
+    let occupied: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT remote_path FROM project_notes WHERE id != ? AND remote_path IS NOT NULL",
+    )
+    .bind(&note.id)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|path| normalized_path(&path))
+    .collect();
+    let destination_root = destination
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let overview_taken = project_version_id.is_none()
+        && destination_root.is_some_and(|root| {
+            (note.remote_path.is_none() || is_legacy_overview(&note, root))
+                && [legacy_overview_path(root), overview_path(root)]
+                    .iter()
+                    .any(|path| occupied.contains(&normalized_path(&path_to_string(path))))
+        });
+    if overview_taken
+        || note
+            .remote_path
             .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
+            .is_some_and(|path| occupied.contains(&normalized_path(path)))
+    {
+        return Err(AppError::Validation(
+            "笔记路径已被其他项目或版本占用，请为项目配置独立归档目录".into(),
+        ));
+    }
+    if note.remote_path.is_none() {
+        if let Some(destination) = destination_root {
             let path = if let Some(label) = version_label {
-                version_path(
-                    &mut tx,
-                    project_id,
-                    &destination,
-                    project_version_id.unwrap(),
-                    &label,
-                )
-                .await?
+                version_path(occupied, destination, project_version_id.unwrap(), &label)
             } else {
                 // Reconcile unopened legacy files before selecting the new overview path.
                 legacy_overview_path(destination)
@@ -408,21 +429,15 @@ fn safe_stem(label: &str, version_id: &str) -> String {
     stem
 }
 
-async fn version_path(
-    connection: &mut SqliteConnection,
-    project_id: &str,
+fn version_path(
+    mut paths: HashSet<String>,
     destination: &str,
     version_id: &str,
     label: &str,
-) -> Result<PathBuf, AppError> {
-    let paths: Vec<String> = sqlx::query_scalar(
-        "SELECT remote_path FROM project_notes WHERE project_id = ? AND remote_path IS NOT NULL",
-    )
-    .bind(project_id)
-    .fetch_all(connection)
-    .await?;
-    let mut paths: Vec<String> = paths.iter().map(|path| path.to_lowercase()).collect();
-    paths.push(path_to_string(&overview_path(destination)).to_lowercase());
+) -> PathBuf {
+    paths.insert(normalized_path(&path_to_string(&overview_path(
+        destination,
+    ))));
     let stem = safe_stem(label, version_id);
     let parent = PathBuf::from(destination).join(NOTES_SUBDIR);
     let mut path = parent.join(format!("{stem}.md"));
@@ -432,7 +447,7 @@ async fn version_path(
         .take(4)
         .collect();
     let mut collision = 0;
-    while paths.contains(&path_to_string(&path).to_lowercase()) {
+    while paths.contains(&normalized_path(&path_to_string(&path))) {
         collision += 1;
         let suffix = if collision == 1 {
             format!("-{short_id}")
@@ -445,7 +460,7 @@ async fn version_path(
             .collect();
         path = parent.join(format!("{prefix}{suffix}.md"));
     }
-    Ok(path)
+    path
 }
 
 pub async fn get(
@@ -500,11 +515,22 @@ pub async fn update_content(
     {
         return Err(AppError::Conflict(REVISION_CONFLICT.into()));
     }
-    let updated = sqlx::query_as::<_, ProjectNote>(
-        "UPDATE project_notes SET content = ?, content_revision = content_revision + 1, status = CASE WHEN remote_path IS NULL THEN 'local_only' ELSE 'pending' END, attempt_count = 0, next_retry_at = NULL, error_message = NULL, conflict_backup_path = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND content_revision = ? RETURNING *",
-    ).bind(input.content).bind(&note.id).bind(note.content_revision).fetch_optional(pool).await?
+    let query = if note.status == "conflict" {
+        "UPDATE project_notes SET content = ?, content_revision = content_revision + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND content_revision = ? RETURNING *"
+    } else {
+        "UPDATE project_notes SET content = ?, content_revision = content_revision + 1, status = CASE WHEN remote_path IS NULL THEN 'local_only' ELSE 'pending' END, attempt_count = 0, next_retry_at = NULL, error_message = NULL, conflict_backup_path = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND content_revision = ? RETURNING *"
+    };
+    let updated = sqlx::query_as::<_, ProjectNote>(query)
+        .bind(input.content)
+        .bind(&note.id)
+        .bind(note.content_revision)
+        .fetch_optional(pool)
+        .await?
         .ok_or_else(|| AppError::Conflict(REVISION_CONFLICT.into()))?;
     emit_updated(app, &updated);
+    if updated.status == "conflict" {
+        return Ok(updated);
+    }
     let synced = sync_note(pool, &updated, false).await?;
     emit_updated(app, &synced);
     Ok(synced)
@@ -676,14 +702,26 @@ async fn reconcile(
     Ok(updated)
 }
 
+enum ExpectedFile<'a> {
+    Unchecked,
+    Matches(&'a [u8]),
+    Absent,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static FAIL_BACKUP: ();
+    static RECREATE_REMOTE: ();
+}
+
 async fn atomic_write(remote: &Path, content: &str) -> Result<(), AppError> {
-    atomic_write_bytes(remote, content.as_bytes(), None).await
+    atomic_write_bytes(remote, content.as_bytes(), ExpectedFile::Unchecked).await
 }
 
 async fn atomic_write_bytes(
     remote: &Path,
     content: &[u8],
-    expected: Option<&[u8]>,
+    expected: ExpectedFile<'_>,
 ) -> Result<(), AppError> {
     let parent = remote
         .parent()
@@ -697,7 +735,15 @@ async fn atomic_write_bytes(
                 "note content verification failed",
             )));
         }
-        if let Some(expected) = expected {
+        if let ExpectedFile::Absent = expected {
+            #[cfg(test)]
+            if RECREATE_REMOTE.try_with(|_| ()).is_ok() {
+                tokio::fs::write(remote, b"recreated").await?;
+            }
+            publish_overview(&temporary, remote).await?;
+            return Ok(());
+        }
+        if let ExpectedFile::Matches(expected) = expected {
             if tokio::fs::read(remote).await? != expected {
                 return Err(AppError::Io(std::io::Error::other(
                     "external note changed again",
@@ -708,7 +754,7 @@ async fn atomic_write_bytes(
         Ok(())
     }
     .await;
-    if result.is_err() {
+    if result.is_err() || matches!(expected, ExpectedFile::Absent) {
         let _ = tokio::fs::remove_file(&temporary).await;
     }
     result
@@ -716,6 +762,10 @@ async fn atomic_write_bytes(
 
 async fn write_conflict_backup(remote: &Path, content: &[u8]) -> Result<PathBuf, AppError> {
     use tokio::io::AsyncWriteExt;
+    #[cfg(test)]
+    if FAIL_BACKUP.try_with(|_| ()).is_ok() {
+        return Err(AppError::Io(std::io::Error::other("backup unavailable")));
+    }
     let stem = remote.file_stem().unwrap_or_default().to_string_lossy();
     let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     // create_new prevents two conflicts in the same second from losing an earlier backup.
@@ -822,7 +872,13 @@ pub async fn resolve_conflict(
                     write_conflict_backup(remote, disk_bytes).await?;
                 }
             }
-            atomic_write_bytes(remote, note.content.as_bytes(), disk.as_deref()).await?;
+            atomic_write_bytes(
+                remote,
+                note.content.as_bytes(),
+                disk.as_deref()
+                    .map_or(ExpectedFile::Absent, ExpectedFile::Matches),
+            )
+            .await?;
             mark_synced(pool, &note, &note.content, false).await
         } else {
             let disk = match tokio::fs::read_to_string(remote).await {
@@ -1117,6 +1173,76 @@ mod tests {
         assert_eq!(backup_content, "external edit from Obsidian");
     }
 
+    #[tokio::test]
+    async fn shared_archive_separates_versions_and_blocks_overview_reuse() {
+        let pool = db::test_pool().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let root = path_to_string(workspace.path());
+        let mut paths = Vec::new();
+        for project in ["first", "second"] {
+            sqlx::query("INSERT INTO projects (id, name, destination_directory) VALUES (?, ?, ?)")
+                .bind(project)
+                .bind(project)
+                .bind(&root)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO project_versions (id, project_id, version_label) VALUES (?, ?, '1.0')",
+            )
+            .bind(project)
+            .bind(project)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let save = |version: Option<String>| UpdateProjectNoteInput {
+                project_id: project.into(),
+                project_version_id: version,
+                content: project.into(),
+                expected_revision: None,
+            };
+            let note = update_content(&pool, None, save(Some(project.into())))
+                .await
+                .unwrap();
+            assert_eq!(note.status, "synced");
+            paths.push(note.remote_path.unwrap());
+            let overview = update_content(&pool, None, save(None)).await;
+            if project == "first" {
+                assert_eq!(overview.unwrap().status, "synced");
+            } else {
+                assert!(
+                    matches!(overview, Err(AppError::Validation(message)) if message.contains("独立归档目录"))
+                );
+                assert!(refresh_for_external_push(&pool, None, project, None)
+                    .await
+                    .is_err());
+            }
+        }
+        assert_ne!(normalized_path(&paths[0]), normalized_path(&paths[1]));
+        assert_eq!(
+            tokio::fs::read(overview_path(&root)).await.unwrap(),
+            b"first"
+        );
+        for (project, path) in ["first", "second"].into_iter().zip(&paths) {
+            assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), project);
+            let refreshed = refresh_for_external_push(&pool, None, project, Some(project))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(refreshed.content, project);
+        }
+        // Pre-existing aliases must be blocked before a refresh reads either file.
+        sqlx::query("UPDATE project_notes SET remote_path = ? WHERE project_version_id = 'second'")
+            .bind(paths[0].to_uppercase().replace('/', "\\"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            refresh_for_external_push(&pool, None, "first", Some("first")).await,
+            Err(AppError::Validation(_))
+        ));
+    }
+
     async fn conflict_for_keep_local(
         pool: &SqlitePool,
     ) -> (
@@ -1152,6 +1278,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conflict_draft_returning_to_base_waits_for_explicit_resolution() {
+        let pool = db::test_pool().await;
+        let (_workspace, note, input) = conflict_for_keep_local(&pool).await;
+        let remote = note.remote_path.as_ref().unwrap();
+        let draft = update_content(
+            &pool,
+            None,
+            UpdateProjectNoteInput {
+                project_id: input.project_id.clone(),
+                project_version_id: None,
+                content: "base".into(),
+                expected_revision: Some(note.content_revision),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(draft.status, "conflict");
+        assert_eq!(draft.content_revision, note.content_revision + 1);
+        assert_eq!(draft.conflict_backup_path, note.conflict_backup_path);
+        assert_eq!(tokio::fs::read(remote).await.unwrap(), b"A");
+        let resolved = resolve_conflict(&pool, None, input).await.unwrap();
+        assert_eq!(resolved.status, "synced");
+        assert_eq!(tokio::fs::read(remote).await.unwrap(), b"base");
+        assert_eq!(
+            tokio::fs::read(note.conflict_backup_path.unwrap())
+                .await
+                .unwrap(),
+            b"A"
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_local_never_replaces_a_recreated_file() {
+        let pool = db::test_pool().await;
+        let (_workspace, note, input) = conflict_for_keep_local(&pool).await;
+        let remote = note.remote_path.unwrap();
+        tokio::fs::remove_file(&remote).await.unwrap();
+        let failed = RECREATE_REMOTE
+            .scope((), resolve_conflict(&pool, None, input))
+            .await
+            .unwrap();
+        assert_eq!(failed.status, "conflict");
+        assert_eq!(tokio::fs::read(&remote).await.unwrap(), b"recreated");
+        tokio::fs::remove_file(&remote).await.unwrap();
+        let resolved = resolve_conflict(
+            &pool,
+            None,
+            ResolveProjectNoteConflictInput {
+                project_id: note.project_id,
+                project_version_id: None,
+                strategy: "keep_local".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.status, "synced");
+        assert_eq!(tokio::fs::read(&remote).await.unwrap(), b"local");
+    }
+
+    #[tokio::test]
     async fn keep_local_preserves_both_external_edits() {
         let pool = db::test_pool().await;
         let (_workspace, note, input) = conflict_for_keep_local(&pool).await;
@@ -1181,22 +1367,12 @@ mod tests {
     async fn keep_local_aborts_when_latest_backup_cannot_be_created() {
         let pool = db::test_pool().await;
         let (_workspace, note, input) = conflict_for_keep_local(&pool).await;
-        let remote_base = Path::new(note.remote_path.as_ref().unwrap());
-        let parent_len = remote_base.parent().unwrap().as_os_str().len();
-        let stem_len = if cfg!(windows) {
-            250usize.saturating_sub(parent_len + 4).max(16)
-        } else {
-            240
-        };
-        let remote = remote_base.with_file_name(format!("{}.md", "x".repeat(stem_len)));
-        tokio::fs::write(&remote, b"B").await.unwrap();
-        sqlx::query("UPDATE project_notes SET remote_path = ? WHERE id = ?")
-            .bind(path_to_string(&remote))
-            .bind(note.id)
-            .execute(&pool)
+        let remote = Path::new(note.remote_path.as_ref().unwrap());
+        tokio::fs::write(remote, b"B").await.unwrap();
+        let resolved = FAIL_BACKUP
+            .scope((), resolve_conflict(&pool, None, input))
             .await
             .unwrap();
-        let resolved = resolve_conflict(&pool, None, input).await.unwrap();
         assert_eq!(resolved.status, "conflict");
         assert!(resolved.error_message.unwrap().contains("未覆盖"));
         assert_eq!(tokio::fs::read(remote).await.unwrap(), b"B");
