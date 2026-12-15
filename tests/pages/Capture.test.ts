@@ -306,7 +306,7 @@ describe("Capture adaptive label panel trigger", () => {
       const engineHealth = wrapper.get(".session-health").findAll("span")
         .find((status) => status.text() === "AI 已配置")!;
       expect(engineHealth.classes()).toContain("online");
-      expect(wrapper.findAll(".project-controls .icon-button")).toHaveLength(2);
+      expect(wrapper.findAll(".project-controls .icon-button")).toHaveLength(3);
     } finally {
       wrapper.unmount();
     }
@@ -890,7 +890,7 @@ describe("Capture quick-label flow", () => {
     }
   });
 
-  it("renders the session rail, opens all source directories and collapses its tools", async () => {
+  it("renders the session rail, visible tools shelf, and opens all source directories", async () => {
     api.listProjectRecentCaptures.mockResolvedValue([]);
     api.listSourceDirectories.mockResolvedValue([
       { id: "dir-1", projectId: project.id, directory: "D:\\Game", enabled: true, createdAt: "" },
@@ -905,12 +905,6 @@ describe("Capture quick-label flow", () => {
       "归档",
     ]);
     expect(wrapper.get(".session-tools-actions").isVisible()).toBe(true);
-
-    await wrapper.get(".session-tools-toggle").trigger("click");
-    await wrapper.vm.$nextTick();
-    expect(wrapper.get(".session-tools-toggle").attributes("aria-expanded")).toBe("false");
-    expect(wrapper.get(".session-tools-actions").attributes("style")).toContain("display: none");
-    expect(wrapper.text()).toContain("展开会话工具");
     expect(wrapper.text()).toContain("继续使用你习惯的截图方式，新截图会自动出现");
 
     const sourceTrigger = wrapper.get('[aria-label="查看截图来源目录"]');
@@ -1521,7 +1515,7 @@ describe("Capture quick-label flow", () => {
 
     const rows = wrapper.findAll(".game-launch-row");
     expect(rows).toHaveLength(2);
-    expect(rows[0].text()).toContain("Story.exe（推荐）");
+    expect(rows[0].text()).toContain("未知版本 / Story.exe");
     await rows[1].find("button").trigger("click");
     await flushPromises();
 
@@ -1829,7 +1823,7 @@ describe("Capture quick-label flow", () => {
     await start!.trigger("click");
     await flushPromises();
 
-    expect(api.startSession).toHaveBeenCalledWith(project.id);
+    expect(api.startSession).toHaveBeenCalledWith(project.id, null);
     expect(wrapper.text()).toContain("停止会话");
     wrapper.unmount();
   });

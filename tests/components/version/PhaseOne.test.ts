@@ -170,7 +170,7 @@ describe("手选对话数合计", () => {
         works: {},
         saving: false,
       },
-      global: { stubs: { Dialog: { template: "<div><slot /></div>" }, DialogContent: { template: "<div><slot /></div>" } } },
+      global: { stubs: { Dialog: { template: "<div><slot /></div>" }, DialogContent: { template: "<div><slot /></div>" }, DialogTitle: { template: "<h2><slot /></h2>" }, DialogDescription: { template: "<p><slot /></p>" } } },
     });
     expect(wrapper.text()).toContain("当前发行包 · 空包0 条");
     expect(wrapper.text()).toContain("已知小计");
@@ -197,12 +197,12 @@ describe("手选对话数合计", () => {
         works,
         saving: false,
       },
-      global: { stubs: { Dialog: { template: "<div><slot /></div>" }, DialogContent: { template: "<div><slot /></div>" } } },
+      global: { stubs: { Dialog: { template: "<div><slot /></div>" }, DialogContent: { template: "<div><slot /></div>" }, DialogTitle: { template: "<h2><slot /></h2>" }, DialogDescription: { template: "<p><slot /></p>" } } },
     });
     const groups = wrapper.get('[aria-label="按目标作品小计"]');
     expect(groups.text()).toContain(`WORK-A${(20000).toLocaleString()} 条`);
     expect(groups.text()).toContain(`WORK-B${(3500).toLocaleString()} 条`);
-    expect(wrapper.text()).toContain(`已选合计${(23500).toLocaleString()} 条`);
+    expect(wrapper.text()).toMatch(new RegExp(`已选合计\\s*${(23500).toLocaleString()} 条`));
     const withUnknown = [...releases, version("unknown", "未关联旧包", null)];
     await wrapper.setProps({ open: false });
     await wrapper.setProps({ open: true, versions: withUnknown, selectedIds: withUnknown.map((item) => item.id) });

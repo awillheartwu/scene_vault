@@ -299,6 +299,13 @@ class AutoHideScreenshotTests(unittest.TestCase):
         self.bridge.install()
         return self.keymap["screenshot"]
 
+    def screenshot_metadata_files(self):
+        return [
+            path
+            for path in sorted(self.metadata.glob("*.scenevault.json"))
+            if path.name != "install-metrics.scenevault.json"
+        ]
+
     def test_default_off_and_manual_h_keep_the_original_action(self):
         action = self.install(False)
         self.assertTrue(getattr(action, "_scenevault_action", False))
@@ -320,7 +327,7 @@ class AutoHideScreenshotTests(unittest.TestCase):
         self.assertEqual(len(self.renpy.config.all_character_callbacks), 1)
         action()
         self.assertEqual(self.events.count("save"), 1)
-        document = json.loads(next(self.metadata.glob("*.scenevault.json")).read_text())
+        document = json.loads(self.screenshot_metadata_files()[0].read_text())
         self.assertTrue(document["uiSuppressionApplied"])
 
     def test_game_names_cannot_shadow_bridge_modules_or_builtins(self):
@@ -337,7 +344,7 @@ class AutoHideScreenshotTests(unittest.TestCase):
         self.install()
         self.bridge._screenshot_from_screen()
         self.assertEqual(self.events.count("save"), 1)
-        document = json.loads(next(self.metadata.glob("*.scenevault.json")).read_text())
+        document = json.loads(self.screenshot_metadata_files()[0].read_text())
         self.assertTrue(document["uiSuppressionApplied"])
         self.assertIsInstance(self.bridge.screen_action_at, float)
 
@@ -347,7 +354,7 @@ class AutoHideScreenshotTests(unittest.TestCase):
         self.context._current_interact_type = "pause"
         self.bridge._screenshot_from_screen()
         self.assertEqual(self.events.count("save"), 1)
-        self.assertEqual(len(list(self.metadata.glob("*.scenevault.json"))), 1)
+        self.assertEqual(len(self.screenshot_metadata_files()), 1)
 
     def test_live_policy_changes_apply_without_reinstalling_keymap(self):
         action = self.install(False)
@@ -393,7 +400,7 @@ class AutoHideScreenshotTests(unittest.TestCase):
             self.assertEqual(
                 self.events, ["enter", "sustain", "draw", "save", "restore", "callback", "restart"]
             )
-            documents = sorted(self.metadata.glob("*.scenevault.json"))
+            documents = self.screenshot_metadata_files()
             payload = json.loads(documents[-1].read_text(encoding="utf-8"))
             self.assertEqual(payload["speaker"], "Ashley")
             self.assertEqual(payload["dialogue"], "Are you serious?")
@@ -499,7 +506,7 @@ class AutoHideScreenshotTests(unittest.TestCase):
         self.renpy.config.screenshot_callback = fail
         self.install()()
         self.assertEqual(self.events.count("save"), 1)
-        self.assertEqual(len(list(self.metadata.glob("*.scenevault.json"))), 1)
+        self.assertEqual(len(self.screenshot_metadata_files()), 1)
         self.assertFalse(self.hidden)
 
     def test_cancel_restores_without_saving(self):

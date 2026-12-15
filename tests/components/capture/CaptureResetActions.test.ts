@@ -17,8 +17,8 @@ describe('CaptureResetActions',()=>{
   expect(wrapper.emitted('update:selecting')?.[0]).toEqual([true]);
   await wrapper.setProps({ selectableIds: ['a', 'b'], selectedIds: ['a'], selecting: true });
   expect(wrapper.text()).toContain('全选');
-  expect(wrapper.text()).toContain('结束多选');
-  expect(wrapper.text()).not.toContain('撤销所选');
+  expect(wrapper.text()).toContain('撤销分类（1）');
+  expect(wrapper.text()).toContain('退出多选');
   await wrapper.findAll('button').find((button) => button.text() === '全选筛选结果')!.trigger('click');
   await flushPromises();
   expect(wrapper.emitted('selectAll')?.[0]).toEqual([['a', 'b', 'off-page']]);
@@ -26,18 +26,18 @@ describe('CaptureResetActions',()=>{
  });
 });
 
-it('finishes an empty selection without opening a confirmation',async()=>{
+it('exits an empty selection without opening a confirmation',async()=>{
  const wrapper=mount(CaptureResetActions,{props:{filter:{projectId:'p'},selectedIds:[],hasItems:true}});await flushPromises();
  await wrapper.setProps({selecting:true});
- const finish=wrapper.findAll('button').find(button=>button.text()==='结束多选')!;
- expect(finish.attributes('disabled')).toBeUndefined();await finish.trigger('click');
+ const exit=wrapper.findAll('button').find(button=>button.text()==='退出多选')!;
+ expect(exit.attributes('disabled')).toBeUndefined();await exit.trigger('click');
  expect(wrapper.emitted('update:selecting')?.slice(-1)[0]).toEqual([false]);wrapper.unmount();
 });
 
 it('keeps selection when a confirmation is closed before execution',async()=>{
  const wrapper=mount(CaptureResetActions,{props:{filter:{projectId:'p'},selectedIds:[],hasItems:true},global:{stubs:{CaptureResetDialog:true}}});await flushPromises();
  await wrapper.setProps({selectedIds:['a'],selecting:true});
- await wrapper.findAll('button').find(button=>button.text()==='结束多选')!.trigger('click');
+ await wrapper.findAll('button').find(button=>button.text()==='撤销分类（1）')!.trigger('click');
  expect(wrapper.emitted('clear')).toBeUndefined();
  wrapper.getComponent({name:'CaptureResetDialog'}).vm.$emit('close');await flushPromises();
  expect(wrapper.emitted('clear')).toBeUndefined();expect(wrapper.text()).toContain('已选 1 张');wrapper.unmount();

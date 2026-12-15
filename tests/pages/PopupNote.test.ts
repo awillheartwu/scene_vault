@@ -24,7 +24,10 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: vi.fn(() => ({ hide: vi.fn(async () => {}) })),
 }));
 
-vi.mock("@/lib/capture-api", () => ({ captureApi: api }));
+vi.mock("@/lib/capture-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/capture-api")>()),
+  captureApi: api,
+}));
 
 import PopupNote from "@/pages/PopupNote.vue";
 
@@ -76,7 +79,7 @@ describe("PopupNote project refresh", () => {
     eventHandlers.get("note:refresh")?.({ payload: null });
     await flushPromises();
 
-    expect(api.getProjectNote).toHaveBeenCalledWith(project.id);
+    expect(api.getProjectNote).toHaveBeenCalledWith(project.id, null);
     expect(wrapper.text()).toContain("ABC");
     expect(wrapper.get("textarea").element).toHaveProperty("value", "录制笔记");
     wrapper.unmount();

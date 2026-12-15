@@ -356,9 +356,9 @@ describe("Home project library", () => {
     const wrapper = mount(Home, {
       global: {
         stubs: {
-          CaptureThumbnail: {
-            props: ["item"],
-            template: "<div class='thumb-stub' :data-item='item && item.id' />",
+          ProjectCoverImage: {
+            props: ["projectId", "coverCaptureItemId"],
+            template: "<div class='thumb-stub' :data-item='coverCaptureItemId' />",
           },
         },
       },
@@ -387,14 +387,14 @@ describe("Home project library", () => {
     wrapper.unmount();
   });
 
-  it.each(["grid", "list"])("selects a project before opening the workbench or capture in %s", async (view) => {
+  it.each(["grid", "list"])("selects a project before opening capture in %s", async (view) => {
     localStorage.setItem("scene-vault.home.project-view", view);
     const wrapper = mount(Home);
     await flushPromises();
 
     await wrapper.get('button[aria-label="打开项目：BAD"]').trigger("click");
     expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-bad");
-    expect(push).toHaveBeenCalledWith("/workbench");
+    expect(push).toHaveBeenCalledWith("/capture");
 
     await wrapper.get('button[aria-label="继续捕获 Summer Heat"]').trigger("click");
     expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-summer");
@@ -617,14 +617,14 @@ describe("Home project context menu", () => {
     await flushPromises();
 
     expect(push).not.toHaveBeenCalled();
-    menuItem("打开项目").click();
+    menuItem("查看人物页").click();
     await flushPromises();
     expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-bad");
     expect(push).toHaveBeenLastCalledWith("/workbench");
 
     await wrapper.findAllComponents(ProjectHomeCard)[1].trigger("contextmenu", { clientX: 140, clientY: 80 });
     await flushPromises();
-    menuItem("继续捕获").click();
+    menuItem("打开捕获页").click();
     await flushPromises();
     expect(localStorage.getItem("scene-vault.capture.project")).toBe("project-summer");
     expect(push).toHaveBeenLastCalledWith("/capture");

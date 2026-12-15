@@ -244,7 +244,7 @@ pub struct PendingThumbnailPublish {
 
 pub enum PreparedThumbnail {
     Hit(ThumbnailRead),
-    Generated(PendingThumbnailPublish),
+    Generated(Box<PendingThumbnailPublish>),
 }
 
 /// Coordinates the two short capture locks; source I/O and decoding stay outside.
@@ -346,7 +346,7 @@ pub async fn read_capture_thumbnail(
                             "图片状态已变化，请重新读取缩略图".to_owned(),
                         ));
                     }
-                    publish_prepared_thumbnail(pending, guard, held_started).await?
+                    publish_prepared_thumbnail(*pending, guard, held_started).await?
                 }
             };
             (
@@ -593,14 +593,16 @@ fn prepare_cached_timed(
             continue;
         }
         finish_timing(&mut timing, started);
-        return Ok(PreparedThumbnail::Generated(PendingThumbnailPublish {
-            cache: cache.to_path_buf(),
-            cache_limit_bytes,
-            bytes,
-            source: before,
-            observed_pair,
-            timing,
-        }));
+        return Ok(PreparedThumbnail::Generated(Box::new(
+            PendingThumbnailPublish {
+                cache: cache.to_path_buf(),
+                cache_limit_bytes,
+                bytes,
+                source: before,
+                observed_pair,
+                timing,
+            },
+        )));
     }
     Err(AppError::Image(
         "thumbnail source changed repeatedly during generation".to_owned(),
@@ -665,7 +667,7 @@ pub async fn read_thumbnail_timed(
     {
         PreparedThumbnail::Hit(read) => Ok(read),
         PreparedThumbnail::Generated(pending) => {
-            tokio::task::spawn_blocking(move || publish_pending(pending))
+            tokio::task::spawn_blocking(move || publish_pending(*pending))
                 .await
                 .map_err(|error| {
                     AppError::Image(format!("thumbnail publish task failed: {error}"))
@@ -703,7 +705,7 @@ fn read_cached_timed(
 ) -> Result<(Vec<u8>, ThumbnailReadTiming), AppError> {
     let read = match prepare_cached_timed(cache, source, generation, cache_limit_bytes, decode)? {
         PreparedThumbnail::Hit(read) => read,
-        PreparedThumbnail::Generated(pending) => publish_pending(pending)?.0,
+        PreparedThumbnail::Generated(pending) => publish_pending(*pending)?.0,
     };
     Ok((read.bytes, read.timing))
 }

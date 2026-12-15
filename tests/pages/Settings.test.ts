@@ -44,6 +44,7 @@ vi.mock("@/lib/capture-api", () => ({
 }));
 
 vi.mock("vue-router", () => ({
+  useRoute: () => ({ query: {} }),
   onBeforeRouteLeave: (guard: (...args: unknown[]) => unknown) => {
     leaveGuard.current = guard;
   },
@@ -172,6 +173,7 @@ function mountSettings() {
         ColorField: true,
         CornerFallbackPicker: true,
         FaceTextPositionPicker: true,
+        ExternalConnectorSettings: true,
       },
     },
   });
@@ -245,9 +247,10 @@ describe("Settings category navigation", () => {
       "视觉处理参数",
       "视觉引擎",
       "资源与存储",
+      "外部连接器",
     ]);
     expect(tabs[0].attributes("aria-selected")).toBe("true");
-    expect(page.findAll('[role="tabpanel"]')).toHaveLength(6);
+    expect(page.findAll('[role="tabpanel"]')).toHaveLength(7);
     expect(page.findAll("form")).toHaveLength(6);
 
     expect(page.get("#classify-shortcut").isVisible()).toBe(true);

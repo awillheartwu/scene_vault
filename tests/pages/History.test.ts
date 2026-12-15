@@ -196,44 +196,23 @@ describe("History capture toolbar", () => {
     await flushPromises();
 
     const actions = wrapper.get(".history-reset-actions");
-    await actions.get("summary").trigger("click");
-    await actions.get(".reset-menu-content button").trigger("click");
+    const undoBtn = wrapper.findAll(".history-batch-btn").find((button) => button.text().includes("撤销图片"))!;
+    await undoBtn.trigger("click");
     const row = wrapper.findAll(".history-row")[0];
     await row.trigger("click");
 
     expect(row.classes()).toContain("reset-selected");
     expect((row.get("input").element as HTMLInputElement).checked).toBe(true);
-    expect(actions.text()).toContain("结束多选");
-    expect(row.get(".history-row-select").element.children).toHaveLength(5);
+    expect(actions.text()).toContain("撤销分类（1）");
+    expect(actions.text()).toContain("退出多选");
+    expect(row.get(".history-row-select").element.children).toHaveLength(6);
     expect(row.findAll(".history-media span").map((line) => line.text())).toEqual(["原图 —", "归档 —"]);
 
-    await actions.findAll("button").find((button) => button.text() === "取消")!.trigger("click");
+    await actions.findAll("button").find((button) => button.text().includes("退出多选"))!.trigger("click");
     expect(wrapper.find("input.history-selection").exists()).toBe(false);
     wrapper.unmount();
   });
 
-});
-
-describe("History content tabs", () => {
-  it("switches from screenshot history to the inline debug log panel", async () => {
-    const wrapper = mount(History, { attachTo: document.body });
-    try {
-      await flushPromises();
-      expect(wrapper.find(".history-workspace").exists()).toBe(true);
-
-      const logTab = wrapper.findAll('[data-slot="tabs-trigger"]')
-        .find((tab) => tab.text().includes("调试日志"));
-      expect(logTab).toBeDefined();
-      await logTab?.trigger("mousedown", { button: 0, ctrlKey: false });
-      await flushPromises();
-
-      expect(wrapper.find(".debug-log-panel").exists()).toBe(true);
-      expect(wrapper.find(".history-workspace").exists()).toBe(false);
-      expect(api.listDebugLogs).toHaveBeenCalledOnce();
-    } finally {
-      wrapper.unmount();
-    }
-  });
 });
 
 describe("History pagination", () => {
@@ -449,7 +428,7 @@ describe("History responsive detail", () => {
 });
 
 describe("History file specs and project badges", () => {
-  it("keeps resolutions and all file issues within five row cells", async () => {
+  it("keeps resolutions and all file issues within six row cells", async () => {
     api.listHistory.mockResolvedValue({
       entries: [{
         ...entry("1", "2026-08-01T00:00:00Z"),
@@ -470,10 +449,10 @@ describe("History file specs and project badges", () => {
     await flushPromises();
     const row = wrapper.get(".history-row-select");
     expect([...row.element.children].map((cell) => cell.className)).toEqual([
-      "history-thumb", "history-main", "history-character", "history-media", "history-status",
+      "history-thumb", "history-main", "history-character", "history-version unassigned", "history-media", "history-status",
     ]);
     expect(row.findAll(".history-media span").map((line) => line.text())).toEqual(["原图 3840×2160", "归档 1920×1080"]);
-    expect(row.findAll(".history-status .file-state-chip").map((chip) => chip.text())).toEqual(["原图缺失", "归档图不可用"]);
+    expect(row.findAll(".history-status .file-state-chip").map((chip) => chip.text())).toEqual(["原图缺失", "归档不可用"]);
     expect(wrapper.get(".history-detail dl").text()).toContain("3840×2160 · PNG · 2.0 KB");
     expect(wrapper.get(".history-detail dl").text()).toContain("1920×1080 · JPEG q90 · 1.0 KB");
     wrapper.unmount();
@@ -624,8 +603,7 @@ describe("History deletion menu", () => {
 it('keeps checked pictures when navigating to another page',async()=>{
  api.listHistory.mockImplementation(async ({offset})=>({entries:[entry(offset ? '2' : '1','2026-08-01T00:00:00Z')],total:120}));
  const wrapper=mount(History);await flushPromises();
- await wrapper.get('.history-reset-actions summary').trigger('click');
- await wrapper.get('.reset-menu-content button').trigger('click');
+ await wrapper.findAll('.history-batch-btn').find((button) => button.text().includes('撤销图片'))!.trigger('click');
  await wrapper.get('.history-row').trigger('click');
  await wrapper.get('[aria-label="下一页"]').trigger('click');await flushPromises();
  expect(wrapper.get('.history-reset-actions').text()).toContain('已选 1 张');
