@@ -369,7 +369,24 @@ if (-not $SkipAI) {
 
     $BuildVenv = Join-Path $env:TEMP "sv-ai-build-venv"
     $VenvPython = Join-Path $BuildVenv "Scripts/python.exe"
-    if (-not (Test-Path $VenvPython)) {
+    $VenvCfg = Join-Path $BuildVenv "pyvenv.cfg"
+    $VenvHealthy = $false
+    if ((Test-Path -LiteralPath $VenvPython -PathType Leaf) -and (Test-Path -LiteralPath $VenvCfg -PathType Leaf)) {
+        try {
+            $probe = Start-Process -FilePath $VenvPython -ArgumentList @("-m", "pip", "--version") -NoNewWindow -PassThru -Wait
+            $VenvHealthy = ($probe.ExitCode -eq 0)
+        } catch {
+            $VenvHealthy = $false
+        }
+    }
+    if (-not $VenvHealthy) {
+        if (Test-Path -LiteralPath $BuildVenv) {
+            Write-Host "  Removing incomplete AI build venv at $BuildVenv"
+            Remove-Item -LiteralPath $BuildVenv -Recurse -Force
+            if (Test-Path -LiteralPath $BuildVenv) {
+                throw "Failed to remove incomplete AI build venv at $BuildVenv"
+            }
+        }
         Run-Native $Python @("-m", "venv", $BuildVenv) (Join-Path $LogDir "venv-create")
     }
     Run-Native $VenvPython @("-m", "pip", "install", "--quiet", "--upgrade", "pip") (Join-Path $LogDir "pip-upgrade")

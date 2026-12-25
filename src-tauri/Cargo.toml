@@ -12,12 +12,11 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "scene_vault_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [profile.release]
-# Single-CGU + thin LTO + strip shrink the installer binary and startup time
-# at the cost of a slower release build; debug builds are unaffected.
-codegen-units = 1
+# Keep ThinLTO and symbol stripping while allowing parallel code generation
+# (default codegen-units = 16); debug builds are unaffected.
 lto = "thin"
 opt-level = 3
 strip = true
