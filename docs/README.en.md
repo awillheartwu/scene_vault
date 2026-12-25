@@ -75,9 +75,19 @@ unclassified/scene/private classifications stay manual.
   image and avatar generation, SFace/ArcFace switching
 - **Reliable archiving**: local or NAS, atomic writes, automatic retry with
   backoff, no data loss on NAS disconnects
-- **File lifecycle**: project-wide source relocation and missing/replaced file
-  checks; sources are never deleted, while archive targets can be recycled
-  locally or permanently removed from UNC/NAS after explicit confirmation
+- **File lifecycle**: project-wide source relocation, archive target lookup after
+  an archive folder is renamed or moved (recursive match by capture ID), and
+  missing/replaced file checks; sources are never deleted, while archive targets
+  can be recycled locally or permanently removed from UNC/NAS after explicit
+  confirmation
+- **Version & play records (1.0.23)**: independent game release profiles,
+  project overview and per-version dual-layer notes, playtime tracking with
+  automatic idle deduction and global trends, plus optional generic external
+  connectors (`protocolVersion: 1`) that stay offline unless configured
+- **Scoring manifest**: automatically maintains `project.json` (character ↔
+  image mapping) in archived character folders for scoring plugins; a global
+  toggle controls automatic maintenance, and manual generation remains
+  available when disabled
 - **Data safety**: integrity preflight, consistent backups (SHA-256 manifest),
   two-phase restore with rollback, minimal recovery UI when the database cannot
   open, automatic pre-migration backups
@@ -120,7 +130,7 @@ python -m scene_vault_ai health
 
 `scripts/release-windows.ps1` builds both NSIS installers in one pass: frontend
 build → PyInstaller sidecar → models/fonts packaging → NSIS. Common flags:
-`-SkipAI` (small package only), `-AffinityMask` (local default: 0x3FF, CPU 0–9),
+`-SkipAI` (small package only), `-AffinityMask` (optional CPU affinity mask, unrestricted by default),
 `-SignCertificatePath` (optional signing). GitHub
 Actions (`.github/workflows/release-windows.yml`) builds automatically on `v*`
 tags and attaches the installers to the Release.
@@ -142,6 +152,8 @@ AGENTS.md            AI agent working constraints
 
 ## Documentation
 
+- [Project profile](project-profile.md)
+- [Documentation index](README.md)
 - [Project context](PROJECT_CONTEXT.md)
 - [Architecture](ARCHITECTURE.md)
 - [Data model](DATA_MODEL.md)
@@ -156,7 +168,9 @@ AGENTS.md            AI agent working constraints
 
 - The database and user data live in the Tauri app data directory (under
   `%APPDATA%` / `%LOCALAPPDATA%`), never inside the repo or media folders;
-  uninstalling the app keeps your data.
+  uninstalling keeps your data by default, but checking the option to remove
+  app data during uninstall deletes both the main database and the default
+  backup directory.
 - The bundled annotation font (得意黑 / Smiley Sans) is SIL OFL-1.1; YuNet/SFace
   models come from opencv_zoo.
 - ArcFace weights (`w600k_r50.onnx`) are non-commercial and user-provided; when
@@ -184,4 +198,37 @@ AGENTS.md            AI agent working constraints
   member-only; use Forgejo Releases or file hosting instead.
 - **Where are the backups?** Settings → Resource & storage → Data safety:
   preflight, backup (SHA-256 manifest), restore (two-phase with rollback) and
-  index maintenance; a damaged database opens the minimal recovery UI.
+  index maintenance; a damaged database opens the minimal recovery UI. See
+  “Backup and new-machine recovery” below for scope and recovery steps.
+
+## Backup and new-machine recovery
+
+- A backup contains only the SQLite index and metadata (projects, characters,
+  classifications, notes, Face Bank data and settings). It does not include source
+  screenshots, NAS archives, external connector PATs stored in the OS credential
+  store, or user-provided ArcFace weights.
+- On the first launch of a new version that requires a schema migration, the
+  app automatically backs up the old database separately to `backups/automatic/`
+  (keeping the latest 3 automatic backups) and never removes manual backups
+  created from Data safety.
+- Create manual backups regularly from Settings → Resource & storage → Data safety,
+  and copy both the `.sqlite` file and its adjacent `.manifest.json` file to a NAS
+  or another disk.
+- If the database is damaged or will not open, or when moving to a new machine,
+  install or open Scene Vault first. Open Settings → Resource & storage → Data safety when
+  the app can start; otherwise the app enters the minimal recovery screen automatically.
+- Select a previously created backup file in the restore entry. The app validates
+  and stages it, runs a two-phase restore on restart, and rolls back to the previous
+  database if the restore fails.
+- Source screenshots and NAS archives remain at their original paths after restore.
+  If paths changed on the new machine, relocate source folders or recover archive
+  targets in the project.
+- Reconfigure external connectors by re-entering their PATs into the OS credential
+  store. Model path settings are restored with the database, while user-provided
+  weight files (such as ArcFace) are not included in the backup — verify the
+  paths on a new machine and reselect model files if needed.
+- Uninstalling Scene Vault keeps the database and default backups by default,
+  but checking the option to remove app data during uninstall (or a system drive
+  failure) deletes both. Copy `.sqlite` and `.manifest.json` outside the app
+  data directory (such as to a NAS or external drive) before uninstalling or
+  reinstalling.

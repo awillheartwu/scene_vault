@@ -1,8 +1,8 @@
 # Scene Vault 1.0 规模基准
 
-对应 [ROADMAP.md](../../docs/ROADMAP.md) M6 的“1.0 规模守门”：在单项目
-10,000 张截图、10,000 文件来源目录、100 个角色下，测量启动、历史页、Workbench/
-分类列表、Face Bank 建议、目录扫描和数据库体积，输出可复现的机器可读 JSON。
+Scene Vault 的 1.0 规模守门基准：在单项目 10,000 张截图、10,000 文件来源目录、
+100 个角色下，测量启动、历史页、Workbench/分类列表、Face Bank 建议、目录扫描和
+数据库体积，输出可复现的机器可读 JSON。
 
 ## 为什么是独立脚本
 
@@ -14,11 +14,11 @@
 
 ## 运行
 
-获授权后的重型运行固定到 CPU 0-9（与本机 Windows/WSL 约定一致）：
+在获授权后直接运行（如需限核可在 Linux/WSL 前加 `taskset`）：
 
 ```bash
 cd <repo_root>
-taskset -c 0-9 python3 scripts/scale-benchmark/benchmark_scale_1_0.py \
+python3 scripts/scale-benchmark/benchmark_scale_1_0.py \
   --out docs/benchmarks/scale-1.0-report-2026-08-11.json
 ```
 
@@ -62,8 +62,9 @@ JSON 报告同时输出到 stdout；退出码 0 表示全部门禁通过，1 表
 
 ## 测量内容
 
-- **fixture 构建**：重放 19 个迁移 + 创建 10,000 文件来源目录 + 插入 10,000
-  capture_items、10,000 capture_faces、8,000 Face Bank samples、10,000 基线行。
+- **fixture 构建**：动态重放 `src-tauri/migrations/` 下全部迁移（当前 45 条）+ 创建
+  10,000 文件来源目录 + 插入 10,000 capture_items、10,000 capture_faces、8,000 Face Bank
+  samples、10,000 基线行。
 - **启动类**：全新连接 + WAL + `quick_check` + 关键表计数（`db::initialize` 代理），
   Home 总览查询、最近 100 条。
 - **历史页**：`list_history` 的 COUNT + 深分页（无筛选）。
@@ -96,7 +97,7 @@ JSON 报告同时输出到 stdout；退出码 0 表示全部门禁通过，1 表
   verification）
 - `src-tauri/src/services/capture_discovery_service.rs`（scan）
 - `src-tauri/migrations/`（schema）
-- `docs/ROADMAP.md` M6、`docs/RESOURCE_USAGE.md`（口径）
+- `docs/RESOURCE_USAGE.md`（口径）
 
 JSON 结构示例见
 [docs/benchmarks/scale-1.0-report.example.json](../../docs/benchmarks/scale-1.0-report.example.json)

@@ -1,7 +1,7 @@
 # Scene Vault Agent Guide
 
-本文件适用于整个仓库。开始修改前，先阅读 `docs/PROJECT_CONTEXT.md`、
-`docs/ARCHITECTURE.md` 和与任务有关的文档。
+本文件适用于整个仓库。开始修改前，先阅读 `docs/project-profile.md`、
+`docs/PROJECT_CONTEXT.md`、`docs/ARCHITECTURE.md` 和与任务有关的文档。
 
 ## 产品原则
 

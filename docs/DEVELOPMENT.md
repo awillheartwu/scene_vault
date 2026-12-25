@@ -19,24 +19,20 @@ start-tauri-dev.bat
 
 应用首次启动会在 Tauri app data 目录创建数据库并运行内置迁移。
 
-Windows 原生开发必须使用仓库根目录的 `start-tauri-dev.bat`。该入口通过 affinity mask
-将构建工具限制在 CPU 0–9（10 个逻辑 CPU，mask `0x3FF`）。清理 `target`
-后的首次全量构建使用单个 Cargo job，已有可执行文件时的增量构建使用两个 job；发布
-脚本保留四个 Cargo job 的编译内存预算。job 数不是可使用的 CPU 数，也不受应用图片
-处理设置控制。这保留了避免多个 `rustc.exe` 与 `cl.exe` 同时运行导致内存压力和
-`0xc0000005 (STATUS_ACCESS_VIOLATION)` 的构建约束。WSL 中的重型命令统一使用
-`taskset -c 0-9`。启动入口不再写死 `RAYON_NUM_THREADS=4` 或 `TOKIO_WORKER_THREADS=4`。
+Windows 原生开发推荐使用仓库根目录的 `start-tauri-dev.bat`。开发与发布构建默认不再
+固定 CPU 亲和性，使用系统全部可用逻辑 CPU，并将 `CARGO_BUILD_JOBS` 设为 `8`（可通过
+环境变量覆盖，发布脚本也仍保留可选 `-AffinityMask` 参数以便按需限核）。job 数不是
+可使用的 CPU 数，也不受应用图片处理设置控制。启动入口不再写死 `RAYON_NUM_THREADS=4`
+或 `TOKIO_WORKER_THREADS=4`。
 
-应用内的人脸处理、缩略图生成和图片缩放/编码统一读取“后台处理并行度”（1–32，
+应用内的人脸处理、缩略图生成和图片缩放/编码继续统一读取“后台处理并行度”（1–32，
 默认 4）。该设置控制处理线程和缩略图任务并发，界面、数据库和 WebView2 不纳入此
 限制；它不把整个应用所有进程的合计 CPU 用量封顶。
 
-正常安装后启动的应用不会继承发布构建进程的亲和性。开发入口设置
-`SCENE_VAULT_DEV_RESTORE_AFFINITY=1`，应用在创建运行时和 WebView/Python 子进程前
-恢复系统允许的 CPU 亲和性，构建工具仍保留 CPU 0–9。因此 dev/release 的后台处理
-均按同一设置执行，设置大于 10 时不会被开发构建的十核范围额外截断。只有开发入口
-显式设置此标记才会恢复亲和性；直接启动应用时保留外部启动器指定的范围。恢复失败
-写入启动警告，并保留继承的 CPU 范围。
+正常安装后启动的应用不会继承发布构建进程的亲和性。应用仍保留
+`SCENE_VAULT_DEV_RESTORE_AFFINITY=1` 启动恢复机制：若从带亲和性限制的外部启动器进入
+开发模式，应用会在创建运行时和 WebView/Python 子进程前恢复系统允许的 CPU 亲和性；
+直接启动应用时保留外部启动器指定的范围。恢复失败写入启动警告，并保留继承的 CPU 范围。
 
 ## 日常检查
 
@@ -45,10 +41,9 @@ Windows 原生开发必须使用仓库根目录的 `start-tauri-dev.bat`。该�
 差异检查，以及只读日志核对。前端日常构建只包含 `src/`，测试类型检查由
 `tsconfig.test.json` 单独负责。
 
-CPU 0–9 的约定适用于整个开发过程的高 CPU 操作，包括 `cargo check/test/build`、
-前端类型检查/构建和已获授权的 Python 检查。Windows 手动执行时先将当前 PowerShell
-亲和性设为 `0x3FF`，WSL/Linux 每条重型命令使用 `taskset -c 0-9`。测试和基准仍按
-相应授权阶段执行。
+高负载编译默认使用 `CARGO_BUILD_JOBS=8` 且不强制限核；若在散热或内存受限的机器上
+需要限核，可自行设置 PowerShell `ProcessorAffinity`（如 `0x3FF`）或在 WSL 使用
+`taskset`。测试和基准仍按相应授权阶段执行。
 
 ## 版本收尾
 
@@ -71,9 +66,8 @@ CPU 0–9 的约定适用于整个开发过程的高 CPU 操作，包括 `cargo 
 `pnpm run test:typecheck` 都留在收尾阶段。
 
 ```powershell
-# Windows PowerShell 7：先限制当前进程，子进程继承亲和性。
-(Get-Process -Id $PID).ProcessorAffinity = 0x3FF
-$env:CARGO_BUILD_JOBS = "4"
+# Windows PowerShell：默认不限核，设置适度的 Cargo 编译并行数。
+$env:CARGO_BUILD_JOBS = "8"
 
 pnpm test
 pnpm build
@@ -240,6 +234,10 @@ ArcFace 是可选识别器，用户需自行提供兼容的 ONNX 权重；项目
 会跳过并警告，避免破坏远端幂等身份；`--no-backup` 可显式关闭备份。普通回填计划中的
 稳定标识仅用于匹配，实际新建版本和安装记录使用 UUID v4。
 
+`scripts/migrate_overview_notes.py <归档根目录>` 批量把归档目录下旧的 `笔记.md` 迁移为双层
+随记的 `笔记/总览.md`。默认只读预览，确认后加 `--apply`，需要保留旧文件时加 `--keep-old`。
+脚本拒绝符号链接和 junction，遇到内容不同的目标文件会跳过并保留全部文件。
+
 本机数据库、备份、模型、缓存和测试数据不得提交。不要使用会删除 ignored 评测数据的
 `git clean -fdX`。
 
@@ -255,6 +253,8 @@ ArcFace 是可选识别器，用户需自行提供兼容的 ONNX 权重；项目
 发布顺序为：`dev` 完成收尾、统一版本并提交 → 合入并推送 `main` → 在合入后的提交上
 创建并推送 `vX.Y.Z` 注解标签 → GitHub Actions 构建双包并发布。本地标准打包也从
 `main` 执行。普通分支推送不会自动打包，沿用版本标签作为正式发布触发点。
+本地与 CI 生成的安装包都附带 `SHA256SUMS.txt`（记录本次构建含签名后的 SHA-256），
+CI 会把它和安装包一起上传工件并挂到 Release。
 
 自动 CI 与发布只在 GitHub Actions 执行，Forgejo 用于同步代码。Forgejo 15 在没有自己
 的工作流目录时会回退读取 `.github/workflows`，因此保留只含说明文件的
@@ -281,8 +281,8 @@ CI 在安装工具和构建前校验发布提交已进入 `main`；手动运行�
   Release，CI 从标签名读取版本号；patch 自动累加和 `dev` 推送都不会触发发布。
 - **发布公告**：使用 Node.js 18.3+，内置于本地发版收尾步骤。提前通过环境变量或仓库根
   目录被忽略的 `.env.local` / `.env` 配置 `RELEASE_PUBLISH_URL`、`RELEASE_PUBLISH_TOKEN`
-  （进程环境变量优先，也支持优先读取 `DISCORD_PUBLISH_URL`、`DISCORD_PUBLISH_TOKEN`）后，
-  在推送 `vX.Y.Z` 标签后自动执行
+  （进程环境变量优先，也支持优先读取 `DISCORD_PUBLISH_URL`、`DISCORD_PUBLISH_TOKEN`），
+  字段示例见仓库根目录 `.env.example`。按本地发版收尾步骤推送 `vX.Y.Z` 标签后自动执行
   `node scripts/announce-release.mjs --version vX.Y.Z`（或本地打包时传
   `release-windows.ps1 -Version X.Y.Z -CreateTag -Announce`，CI 环境自动跳过）。
   脚本默认不探测 GitHub Release 404（可传 `--check-release` 启用），并在摘要末尾自动
@@ -312,6 +312,8 @@ CI 在安装工具和构建前校验发布提交已进入 `main`；手动运行�
 
 ## 文档职责
 
+- [project-profile.md](project-profile.md)：项目状态、四维定位、组件边界、规范例外与复核触发。
+- [README.md](README.md)：docs 索引，说明各文档的唯一职责与主要读者。
 - [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md)：产品定位、当前能力和非目标。
 - [ARCHITECTURE.md](ARCHITECTURE.md)：组件边界与系统级规则。
 - [DATA_MODEL.md](DATA_MODEL.md)：表关系、字段语义和数据约束。
