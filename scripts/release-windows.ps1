@@ -278,9 +278,14 @@ if (-not $PnpmJs) {
 $NpmGlobal = ""
 if ($PnpmJs) { $NpmGlobal = Split-Path -Parent (Split-Path -Parent $PnpmJs) }
 $env:Path = "$(Split-Path -Parent $Node);$NpmGlobal;$(Split-Path -Parent $Cargo);" + $env:Path
-# Keep a moderate build-job budget for compiler memory stability. Cargo jobs
-# are separate from CPU affinity and from the application's image-thread limit.
-$env:CARGO_BUILD_JOBS = "8"
+# Keep a moderate build-job budget for compiler memory stability and CI
+# runners: default to min(16, logical CPU count) unless already overridden.
+# Cargo jobs are separate from CPU affinity and from the application's
+# image-thread limit.
+if (-not $env:CARGO_BUILD_JOBS) {
+    $defaultJobs = [Math]::Max(1, [Math]::Min(16, [Environment]::ProcessorCount))
+    $env:CARGO_BUILD_JOBS = "$defaultJobs"
+}
 # Keep machine-specific home paths out of dependency panic locations in the
 # shipped executable. Encoded flags preserve paths containing spaces and any
 # existing compiler flags using Cargo's documented precedence.

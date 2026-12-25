@@ -78,7 +78,8 @@
   `main`，正式 `vX.Y.Z` 标签指向已合入 `main` 的提交。`dev` 推送不触发安装包构建。
 - 验证方式：日常只做产品源码的类型/编译、格式与差异检查，以及只读日志核对，不运行测试
   或基准。版本收尾按 [开发指南](DEVELOPMENT.md) 执行前端测试与构建、Rust 测试、Python
-  unittest 和 Windows 实机验收。本地构建默认不限核、`CARGO_BUILD_JOBS=8`（脚本仍保留
+  unittest 和 Windows 实机验收。本地构建默认不限核、`CARGO_BUILD_JOBS` 上限为
+  `min(16, 逻辑 CPU 数)`（脚本仍保留
   可选 `-AffinityMask` 限核入口，应用内后台处理并行度独立控制）。
 - 恢复路径：手动备份与 `.manifest.json` 定期复制到 NAS 或另一块磁盘；恢复入口为设置 →
   资源与存储 → 数据安全，或数据库无法打开时的最小恢复界面。重启时两阶段恢复并保留回滚

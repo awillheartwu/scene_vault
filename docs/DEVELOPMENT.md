@@ -20,8 +20,9 @@ start-tauri-dev.bat
 应用首次启动会在 Tauri app data 目录创建数据库并运行内置迁移。
 
 Windows 原生开发推荐使用仓库根目录的 `start-tauri-dev.bat`。开发与发布构建默认不再
-固定 CPU 亲和性，使用系统全部可用逻辑 CPU，并将 `CARGO_BUILD_JOBS` 设为 `8`（可通过
-环境变量覆盖，发布脚本也仍保留可选 `-AffinityMask` 参数以便按需限核）。job 数不是
+固定 CPU 亲和性，使用系统全部可用逻辑 CPU，并将 `CARGO_BUILD_JOBS` 设为
+`min(16, 逻辑 CPU 数)`（可通过环境变量覆盖，发布脚本也仍保留可选 `-AffinityMask`
+参数以便按需限核）。job 数不是
 可使用的 CPU 数，也不受应用图片处理设置控制。启动入口不再写死 `RAYON_NUM_THREADS=4`
 或 `TOKIO_WORKER_THREADS=4`。
 
@@ -41,7 +42,7 @@ Windows 原生开发推荐使用仓库根目录的 `start-tauri-dev.bat`。开�
 差异检查，以及只读日志核对。前端日常构建只包含 `src/`，测试类型检查由
 `tsconfig.test.json` 单独负责。
 
-高负载编译默认使用 `CARGO_BUILD_JOBS=8` 且不强制限核；若在散热或内存受限的机器上
+高负载编译默认使用 `CARGO_BUILD_JOBS = min(16, 逻辑 CPU 数)` 且不强制限核；若在散热或内存受限的机器上
 需要限核，可自行设置 PowerShell `ProcessorAffinity`（如 `0x3FF`）或在 WSL 使用
 `taskset`。测试和基准仍按相应授权阶段执行。
 
@@ -66,8 +67,8 @@ Windows 原生开发推荐使用仓库根目录的 `start-tauri-dev.bat`。开�
 `pnpm run test:typecheck` 都留在收尾阶段。
 
 ```powershell
-# Windows PowerShell：默认不限核，设置适度的 Cargo 编译并行数。
-$env:CARGO_BUILD_JOBS = "8"
+# Windows PowerShell：默认不限核，设置适度的 Cargo 编译并行数（上限 16）。
+$env:CARGO_BUILD_JOBS = [Math]::Min(16, [Environment]::ProcessorCount)
 
 pnpm test
 pnpm build

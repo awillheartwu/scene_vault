@@ -69,6 +69,8 @@ jobs:
 
       - name: Build installers (small + AI)
         shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: "4"
         run: |
           $svReleaseVersion = (Get-Content -Raw package.json | ConvertFrom-Json).version
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
