@@ -11,26 +11,88 @@ use services::{
 };
 use tauri::Manager;
 
-async fn prune_automatic_backups(
-    backup_directory: &std::path::Path,
-) -> Result<(), error::AppError> {
-    let mut entries = tokio::fs::read_dir(backup_directory).await?;
-    let mut backups = Vec::new();
+const AUTOMATIC_BACKUP_PREFIX: &str = "scene-vault-auto-backup-";
+
+fn backup_manifest_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension(format!(
+        "sqlite.{}",
+        models::data_maintenance::BACKUP_MANIFEST_EXTENSION
+    ))
+}
+
+async fn automatic_backup_target(
+    directory: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let base = format!("{AUTOMATIC_BACKUP_PREFIX}{stamp}");
+    // Pruning can leave gaps in the suffixes. Never reuse a lower number
+    // or the newest backup could immediately be pruned as the oldest.
+    tokio::fs::create_dir_all(directory).await?;
+    let mut entries = tokio::fs::read_dir(directory).await?;
+    let mut last_index = None;
     while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("scene-vault-backup-") && name.ends_with(".sqlite") {
-            backups.push((name, entry.path()));
+        let name = entry.file_name();
+        if let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&base)) {
+            let manifest = format!(".{}", models::data_maintenance::BACKUP_MANIFEST_EXTENSION);
+            let suffix = suffix.strip_suffix(&manifest).unwrap_or(suffix);
+            last_index = last_index.max(automatic_backup_index(suffix));
         }
     }
-    backups.sort_by(|left, right| right.0.cmp(&left.0));
-    for (_, path) in backups.into_iter().skip(3) {
-        let _ = tokio::fs::remove_file(&path).await;
-        let manifest = std::path::PathBuf::from(format!(
-            "{}.{}",
-            path.display(),
-            models::data_maintenance::BACKUP_MANIFEST_EXTENSION
-        ));
-        let _ = tokio::fs::remove_file(manifest).await;
+    let name = match last_index {
+        None => format!("{base}.sqlite"),
+        Some(index) => {
+            let next = index
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("backup index overflow"))?;
+            format!("{base}-{next}.sqlite")
+        }
+    };
+    Ok(directory.join(name))
+}
+
+fn automatic_backup_index(suffix: &str) -> Option<u32> {
+    let suffix = suffix.strip_suffix(".sqlite")?;
+    if suffix.is_empty() {
+        return Some(0);
+    }
+    let digits = suffix.strip_prefix('-')?;
+    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+async fn prune_automatic_backups(
+    automatic_directory: &std::path::Path,
+) -> Result<(), error::AppError> {
+    let mut entries = tokio::fs::read_dir(automatic_directory).await?;
+    let mut backups = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(stem) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(AUTOMATIC_BACKUP_PREFIX))
+        else {
+            continue;
+        };
+        let Some((stamp, suffix)) = stem.split_at_checked(15) else {
+            continue;
+        };
+        let Ok(time) = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S") else {
+            continue;
+        };
+        let Some(index) = automatic_backup_index(suffix) else {
+            continue;
+        };
+        if entry.file_type().await?.is_file() {
+            backups.push((time, index, entry.path()));
+        }
+    }
+    backups.sort_unstable_by(|left, right| right.cmp(left));
+    for (_, _, path) in backups.into_iter().skip(3) {
+        if tokio::fs::remove_file(&path).await.is_ok() {
+            let _ = tokio::fs::remove_file(backup_manifest_path(&path)).await;
+        }
     }
     Ok(())
 }
@@ -59,17 +121,18 @@ async fn open_and_prepare_database(
     };
 
     if database_existed && applied_version < latest {
-        tokio::fs::create_dir_all(backup_directory).await?;
+        let automatic_directory = backup_directory.join("automatic");
+        let target_path = automatic_backup_target(&automatic_directory).await?;
         let maintenance = DataMaintenanceService::new(
             database_path.to_path_buf(),
             env!("CARGO_PKG_VERSION"),
             latest,
         );
-        if let Err(error) = maintenance.create_backup(backup_directory).await {
+        if let Err(error) = maintenance.create_backup(&target_path).await {
             pool.close().await;
             return Err(error.into());
         }
-        prune_automatic_backups(backup_directory).await?;
+        prune_automatic_backups(&automatic_directory).await?;
     }
 
     if let Err(error) = db::migrate(&pool).await {
@@ -686,5 +749,111 @@ mod startup_tests {
         assert!(!restored);
         assert_eq!(probe_value(&pool).await, "old");
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn prune_automatic_backups_keeps_latest_three_and_preserves_manual_backups() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let backup_root = workspace.path().join("backups");
+        let automatic_dir = backup_root.join("automatic");
+        tokio::fs::create_dir_all(&automatic_dir)
+            .await
+            .expect("create automatic dir");
+
+        let manual_root = backup_root.join("scene-vault-backup-20261201-010101.sqlite");
+        let manual_root_manifest = backup_manifest_path(&manual_root);
+        let manual_inside_auto = automatic_dir.join("scene-vault-backup-20261202-010101.sqlite");
+        let manual_inside_auto_manifest = backup_manifest_path(&manual_inside_auto);
+        for path in [
+            &manual_root,
+            &manual_root_manifest,
+            &manual_inside_auto,
+            &manual_inside_auto_manifest,
+        ] {
+            tokio::fs::write(path, b"manual")
+                .await
+                .expect("write manual");
+        }
+
+        let auto_names = [
+            "scene-vault-auto-backup-20261201-010101.sqlite",
+            "scene-vault-auto-backup-20261202-010101.sqlite",
+            "scene-vault-auto-backup-20261202-010101-1.sqlite",
+            "scene-vault-auto-backup-20261202-010101-2.sqlite",
+            "scene-vault-auto-backup-20261202-010101-10.sqlite",
+        ];
+        for name in auto_names {
+            let db_file = automatic_dir.join(name);
+            let manifest_file = backup_manifest_path(&db_file);
+            tokio::fs::write(&db_file, b"auto")
+                .await
+                .expect("write auto db");
+            tokio::fs::write(&manifest_file, b"{}")
+                .await
+                .expect("write auto manifest");
+        }
+
+        prune_automatic_backups(&automatic_dir)
+            .await
+            .expect("prune automatic backups");
+
+        assert!(manual_root.exists());
+        assert!(manual_root_manifest.exists());
+        assert!(manual_inside_auto.exists());
+        assert!(manual_inside_auto_manifest.exists());
+
+        for pruned in [
+            "scene-vault-auto-backup-20261201-010101.sqlite",
+            "scene-vault-auto-backup-20261202-010101.sqlite",
+        ] {
+            let db_file = automatic_dir.join(pruned);
+            assert!(!db_file.exists(), "expected pruned: {pruned}");
+            assert!(!backup_manifest_path(&db_file).exists());
+        }
+        for kept in [
+            "scene-vault-auto-backup-20261202-010101-1.sqlite",
+            "scene-vault-auto-backup-20261202-010101-2.sqlite",
+            "scene-vault-auto-backup-20261202-010101-10.sqlite",
+        ] {
+            let db_file = automatic_dir.join(kept);
+            assert!(db_file.exists(), "expected kept: {kept}");
+            assert!(backup_manifest_path(&db_file).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_backup_target_isolates_prefix_and_advances_after_pruning() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let automatic_dir = workspace.path().join("backups").join("automatic");
+        let first = automatic_backup_target(&automatic_dir)
+            .await
+            .expect("first target");
+        let first_name = first
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("utf8 filename");
+        assert!(first_name.starts_with(AUTOMATIC_BACKUP_PREFIX));
+        assert!(first_name.ends_with(".sqlite"));
+
+        // Simulate a higher indexed backup already existing for the same second
+        // after lower indices were pruned: the next target must advance past it.
+        let stem = first_name.trim_end_matches(".sqlite");
+        let existing_high = automatic_dir.join(format!("{stem}-10.sqlite"));
+        tokio::fs::write(&existing_high, b"auto")
+            .await
+            .expect("write existing high index");
+
+        let next = automatic_backup_target(&automatic_dir)
+            .await
+            .expect("next target");
+        let next_name = next
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("utf8 next filename");
+        if next_name.starts_with(stem) {
+            assert_eq!(next_name, format!("{stem}-11.sqlite"));
+        } else {
+            assert!(next_name.starts_with(AUTOMATIC_BACKUP_PREFIX));
+        }
     }
 }

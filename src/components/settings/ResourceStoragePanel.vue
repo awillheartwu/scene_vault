@@ -674,7 +674,7 @@ onBeforeUnmount(() => {
         <div>
           <span class="eyebrow">数据库</span>
           <h2 id="data-safety-title">数据安全</h2>
-          <p>备份只包含索引与元数据（项目、角色、分类、笔记、Face Bank 和设置），不包含源截图与 NAS 归档。恢复会在应用重启后执行，并保留当前数据库的回滚快照。</p>
+          <p>备份只包含索引与元数据（项目、角色、分类、笔记、Face Bank 和设置），不包含源截图与 NAS 归档。数据库结构升级前的自动备份独立存放在 automatic 子目录（最多保留 3 份），不会清理手动备份；恢复会在应用重启后执行，并保留当前数据库的回滚快照。</p>
         </div>
         <button class="section-action" type="button" :disabled="maintenanceBusy !== null" @click="runPreflight">
           <LoaderCircle v-if="maintenanceBusy === 'preflight'" class="animate-spin" :size="17" />

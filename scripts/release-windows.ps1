@@ -42,12 +42,10 @@ param(
     [switch]$CreateTag,
     # Publish the release announcement locally after packaging (never runs in CI).
     [switch]$Announce,
-    # Local build policy: CPU 0-9 (ten logical CPUs). Child processes inherit
-    # this mask; runtime image-processing threads follow the app setting.
-    [int]$AffinityMask = 0x3FF
-    ,
-    # Skip CPU pinning entirely (GitHub Actions runners have few vCPUs and no
-    # 13900K-style stability constraints).
+    # Optional CPU affinity mask (0 = unrestricted, use all logical CPUs).
+    # Pass e.g. -AffinityMask 0x3FF when pinning build tools is desired.
+    [int]$AffinityMask = 0,
+    # Skip CPU pinning explicitly (kept for CLI/CI compatibility).
     [switch]$SkipAffinity,
     [switch]$SmokeTest
 )
@@ -85,7 +83,11 @@ function Run-Native([string]$FilePath, [string[]]$Arguments, [string]$LogBase) {
     $quoted = @($Arguments | ForEach-Object { Quote-Arg $_ })
     $process = Start-Process -FilePath $FilePath -ArgumentList $quoted -NoNewWindow -PassThru -Wait
     if ($process.ExitCode -ne 0) {
-        throw "Command failed (exit $($process.ExitCode)): $FilePath $($Arguments -join ' ')"
+        $safeArguments = $Arguments.Clone()
+        for ($i = 1; $i -lt $Arguments.Count; $i++) {
+            if ($Arguments[$i - 1] -ieq "/p") { $safeArguments[$i] = "<REDACTED>" }
+        }
+        throw "Command failed (exit $($process.ExitCode)): $FilePath $($safeArguments -join ' ')"
     }
 }
 
@@ -94,34 +96,121 @@ function Get-JsonValue([string]$Path, [string]$Key) {
     return $json.$Key
 }
 
-function Clear-StaleInstallers([string]$Directory) {
-    if (Test-Path $Directory) {
-        Get-ChildItem $Directory -Filter "*setup.exe" -File -ErrorAction SilentlyContinue |
+function Clear-StaleInstallers([string]$Directory, [string]$Filter = "*setup.exe") {
+    if (Test-Path -LiteralPath $Directory) {
+        Get-ChildItem -LiteralPath $Directory -Filter $Filter -File |
             Remove-Item -Force
+        $checksums = Join-Path $Directory "SHA256SUMS.txt"
+        if (Test-Path -LiteralPath $checksums -PathType Leaf) {
+            Remove-Item -LiteralPath $checksums -Force
+        }
     }
 }
 
-# Waits for a build artifact to appear instead of relying on Start-Process
-# -Wait: under WSL-launched PowerShell the process object sometimes never
-# reports completion even though the child already finished and produced its
-# output. Polls every 10 seconds, stops the leftover process once the artifact
-# exists (or after the timeout) and reports whether it was found.
-function Wait-ForArtifact(
-    [System.Diagnostics.Process]$Process,
-    [string]$ArtifactPath,
-    [int]$TimeoutMinutes
+# WSL-launched PowerShell can keep reporting a running process after the child
+# already finished. Run the native build tool through a lightweight wrapper
+# that records the real exit code atomically only after the tool exits. A
+# timeout that forces termination always fails rather than guessing from files.
+function Invoke-TrackedBuild(
+    [string]$FilePath,
+    [string[]]$Arguments,
+    [int]$TimeoutMinutes,
+    [string]$Label
 ) {
-    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 10
-        if (Test-Path $ArtifactPath) {
-            if (-not $Process.HasExited) { Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue }
-            return $true
+    $runId = [guid]::NewGuid().ToString("N")
+    $statusFile = Join-Path $env:TEMP "sv-build-status-$runId.txt"
+    $specFile = Join-Path $env:TEMP "sv-build-spec-$runId.json"
+    $wrapperFile = Join-Path $env:TEMP "sv-build-wrapper-$runId.ps1"
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+    $specJson = @{
+        filePath         = $FilePath
+        arguments        = @($Arguments)
+        statusFile       = $statusFile
+        workingDirectory = $RepoRoot
+    } | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($specFile, $specJson, $utf8NoBom)
+
+    $wrapperCode = @'
+param([string]$SpecPath)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$spec = Get-Content -LiteralPath $SpecPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$code = 1
+try {
+    Set-Location -LiteralPath $spec.workingDirectory
+    $argsList = @($spec.arguments)
+    $global:LASTEXITCODE = $null
+    # Native tools (PyInstaller, Cargo, Tauri CLI) write normal progress lines
+    # to stderr; keep ErrorActionPreference = Continue around invocation so
+    # Windows PowerShell 5.1 does not abort on native stderr output.
+    $ErrorActionPreference = "Continue"
+    & $spec.filePath @argsList
+    $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
+} catch {
+    Write-Error $_
+    $code = 1
+} finally {
+    $ErrorActionPreference = "Stop"
+    $tmp = "$($spec.statusFile).tmp"
+    [System.IO.File]::WriteAllText($tmp, "$code", $utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $spec.statusFile -Force
+}
+exit $code
+'@
+    [System.IO.File]::WriteAllText($wrapperFile, $wrapperCode, $utf8NoBom)
+
+    $shellExe = (Get-Process -Id $PID).Path
+    $wrapperArgs = @(
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", (Quote-Arg $wrapperFile), (Quote-Arg $specFile)
+    )
+    $process = $null
+    try {
+        $process = Start-Process -FilePath $shellExe -ArgumentList $wrapperArgs -WorkingDirectory $RepoRoot -NoNewWindow -PassThru
+        $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+        while ((Get-Date) -lt $deadline) {
+            if (Test-Path -LiteralPath $statusFile -PathType Leaf) {
+                $rawCode = (Get-Content -LiteralPath $statusFile -Raw).Trim()
+                $exitCode = 1
+                if (-not [int]::TryParse($rawCode, [ref]$exitCode)) { $exitCode = 1 }
+                # Give the wrapper a short grace period to exit naturally; if
+                # WSL leaves the handle open after completion was recorded,
+                # close the wrapper cleanly.
+                $waitEnd = (Get-Date).AddSeconds(15)
+                while (-not $process.HasExited -and (Get-Date) -lt $waitEnd) {
+                    Start-Sleep -Milliseconds 500
+                }
+                if (-not $process.HasExited) {
+                    Stop-Process -InputObject $process -Force -ErrorAction SilentlyContinue
+                }
+                if ($exitCode -ne 0) {
+                    throw "$Label failed (exit $exitCode)"
+                }
+                return
+            }
+            if ($process.HasExited) {
+                if (Test-Path -LiteralPath $statusFile -PathType Leaf) { continue }
+                throw "$Label exited without recording completion status (exit $($process.ExitCode))"
+            }
+            Start-Sleep -Seconds 2
         }
-        if ($Process.HasExited) { return $false }
+        if (-not $process.HasExited) {
+            # Kill the entire child tree (PyInstaller/node/cargo/makensis), not just the wrapper shell.
+            $killProc = Start-Process -FilePath "taskkill.exe" -ArgumentList @("/PID", "$($process.Id)", "/T", "/F") -NoNewWindow -PassThru -Wait
+            if ($killProc.ExitCode -ne 0 -and -not $process.HasExited) {
+                Write-Warning "Failed to terminate timed-out process tree PID $($process.Id) (taskkill exit $($killProc.ExitCode))."
+            }
+        }
+        throw "$Label timed out after $TimeoutMinutes minutes"
+    } finally {
+        foreach ($tempFile in @($statusFile, "$statusFile.tmp", $specFile, $wrapperFile)) {
+            if (Test-Path -LiteralPath $tempFile) {
+                Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
-    if (-not $Process.HasExited) { Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue }
-    return $false
 }
 
 # ---------------------------------------------------------------------------
@@ -167,6 +256,7 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
 
 $LogDir = Join-Path $RepoRoot "dist-release"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+Clear-StaleInstallers $LogDir "scene-vault-*-setup.exe"
 
 # Tools are discovered from PATH first, then from standard install locations,
 # so the script runs on a plain machine without manual PATH setup. pnpm is
@@ -188,9 +278,9 @@ if (-not $PnpmJs) {
 $NpmGlobal = ""
 if ($PnpmJs) { $NpmGlobal = Split-Path -Parent (Split-Path -Parent $PnpmJs) }
 $env:Path = "$(Split-Path -Parent $Node);$NpmGlobal;$(Split-Path -Parent $Cargo);" + $env:Path
-# Keep the existing build-job budget for compiler memory stability. Cargo jobs
+# Keep a moderate build-job budget for compiler memory stability. Cargo jobs
 # are separate from CPU affinity and from the application's image-thread limit.
-$env:CARGO_BUILD_JOBS = "4"
+$env:CARGO_BUILD_JOBS = "8"
 # Keep machine-specific home paths out of dependency panic locations in the
 # shipped executable. Encoded flags preserve paths containing spaces and any
 # existing compiler flags using Cargo's documented precedence.
@@ -203,19 +293,17 @@ if ($env:CARGO_ENCODED_RUSTFLAGS) {
 $svHomeRemap = "--remap-path-prefix=$($env:USERPROFILE)=build-user"
 if ($svRustFlags -notcontains $svHomeRemap) { $svRustFlags += $svHomeRemap }
 $env:CARGO_ENCODED_RUSTFLAGS = $svRustFlags -join [char]31
-# Pin this PowerShell process (and therefore every child it spawns, which
-# inherit the mask) to the allowed CPUs before any heavy work starts.
-if (-not $SkipAffinity) {
+# Pin this PowerShell process (and child processes) only when an explicit
+# non-zero -AffinityMask is requested and -SkipAffinity is not set.
+if (-not $SkipAffinity -and $AffinityMask -gt 0) {
     try {
         (Get-Process -Id $PID).ProcessorAffinity = $AffinityMask
     } catch {
         Write-Host "  WARNING: could not pin CPU affinity (0x$('{0:X}' -f $AffinityMask)): $_"
     }
-}
-if ($SkipAffinity) {
-    Write-Host "[0/6] CPU affinity skipped (-SkipAffinity), CARGO_BUILD_JOBS=4"
+    Write-Host "[0/6] CPU affinity 0x$('{0:X}' -f $AffinityMask), CARGO_BUILD_JOBS=$($env:CARGO_BUILD_JOBS)"
 } else {
-    Write-Host "[0/6] CPU affinity 0x$('{0:X}' -f $AffinityMask), CARGO_BUILD_JOBS=4"
+    Write-Host "[0/6] CPU affinity unrestricted, CARGO_BUILD_JOBS=$($env:CARGO_BUILD_JOBS)"
 }
 
 # ---------------------------------------------------------------------------
@@ -291,16 +379,18 @@ if (-not $SkipAI) {
     $DistPath = Join-Path $env:TEMP "sv-ai-dist"
     # Remove stale artifacts from earlier runs so the poll cannot mistake them
     # for the fresh build (this bug shipped an old installer once).
-    Remove-Item -Force (Join-Path $DistPath "scene-vault-ai.exe") -ErrorAction SilentlyContinue
-    $sidecarProcess = Start-Process -FilePath $VenvPython -NoNewWindow -PassThru -ArgumentList @(
+    $sidecarPath = Join-Path $DistPath "scene-vault-ai.exe"
+    if (Test-Path -LiteralPath $sidecarPath) { Remove-Item -LiteralPath $sidecarPath -Force }
+    Invoke-TrackedBuild $VenvPython @(
         "-m", "PyInstaller", "--noconfirm", "--clean",
         "--onefile", "--name", "scene-vault-ai",
         "--distpath", $DistPath,
         "python/sidecar.py"
-    )
-    $sidecarBuilt = Wait-ForArtifact $sidecarProcess (Join-Path $DistPath "scene-vault-ai.exe") 30
-    if (-not $sidecarBuilt) { throw "PyInstaller did not produce scene-vault-ai.exe within 30 minutes" }
-    Copy-Item -Force (Join-Path $DistPath "scene-vault-ai.exe") $SidecarExe
+    ) 30 "PyInstaller sidecar build"
+    if (-not (Test-Path -LiteralPath $sidecarPath -PathType Leaf) -or (Get-Item -LiteralPath $sidecarPath).Length -le 0) {
+        throw "PyInstaller exited cleanly but did not produce a non-empty scene-vault-ai.exe"
+    }
+    Copy-Item -Force $sidecarPath $SidecarExe
     Write-Host "  Sidecar -> $SidecarExe"
 } else {
     Write-Host "[3/6] Skipping AI sidecar and models (-SkipAI)"
@@ -319,29 +409,16 @@ function Build-Installer([string]$ConfigArg, [string]$OutputName) {
     Write-Host "[4/6] tauri build $ConfigArg"
 
     $nsis = Join-Path $RepoRoot "src-tauri/target/release/bundle/nsis"
-    # Remove stale installers from earlier runs: the poll below must only ever
-    # see the installer produced by THIS build.
+    # Remove stale installers from earlier runs so only the installer produced
+    # by THIS build can be picked up.
     Clear-StaleInstallers $nsis
-    $tauriProcess = Start-Process -FilePath $Node -ArgumentList $arguments -NoNewWindow -PassThru
+    Invoke-TrackedBuild $Node $arguments 60 "Tauri NSIS build ($OutputName)"
 
-    $deadline = (Get-Date).AddMinutes(60)
-    $installer = $null
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 10
-        $installer = Get-ChildItem $nsis -Filter "*setup.exe" -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($installer) { break }
-        if ($tauriProcess.HasExited) { break }
+    $installer = Get-ChildItem -LiteralPath $nsis -Filter "*setup.exe" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $installer -or $installer.Length -le 0) {
+        throw "Tauri NSIS build exited cleanly but no non-empty installer was found under $nsis"
     }
-    # The installer file appears near the very end of the bundle step; give the
-    # CLI a short grace period to finish (signing/cleanup) before force-killing.
-    $graceDeadline = (Get-Date).AddMinutes(3)
-    while (-not $tauriProcess.HasExited -and (Get-Date) -lt $graceDeadline) {
-        Start-Sleep -Seconds 10
-    }
-    if (-not $tauriProcess.HasExited) { Stop-Process -Id $tauriProcess.Id -Force -ErrorAction SilentlyContinue }
-    if (-not $installer) { throw "NSIS installer not found under $nsis" }
-
     $output = Join-Path $LogDir $OutputName
     Copy-Item -Force $installer.FullName $output
     Write-Host "  $OutputName ($([math]::Round($installer.Length / 1MB, 1)) MB)"
@@ -376,6 +453,18 @@ if ($SignCertificatePath) {
         if (Test-Path $MainExe) { Run-Native $Signtool ($Common + $MainExe) (Join-Path $LogDir "sign-main") }
     }
 }
+
+# Hash the final signed bytes of this run's installers only.
+$checksumLines = @($SmallInstaller, $AiInstaller) | Where-Object { $_ } |
+    Sort-Object { [System.IO.Path]::GetFileName($_) } | ForEach-Object {
+        $hash = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $([System.IO.Path]::GetFileName($_))"
+    }
+[System.IO.File]::WriteAllText(
+    (Join-Path $LogDir "SHA256SUMS.txt"),
+    ($checksumLines -join "`n") + "`n",
+    [System.Text.UTF8Encoding]::new($false)
+)
 
 if ($CreateTag) {
     git tag -a "v$Version" -m "Scene Vault $Version"
